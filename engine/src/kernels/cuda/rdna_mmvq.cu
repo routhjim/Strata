@@ -34,6 +34,8 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2, float* y2, int n_out2);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_seg_mix(const uint16_t* const* bw, float* const* by, const int* bn, int nbf, const void* const* w, float* const* y, const int* n_out,
+                  int nq8, const float* x, const void* xq, int n_in, int ncols, const float* dt, const float* ssm_a, void* stream);
 bool rdna_route_shared(const float* x, int n_in, const uint16_t* w_router, float* logits, int n_expert, const uint16_t* w_gate_inp,
                        float* sg, const void* xq, const void* w_gate, const void* w_up, float* gate, float* up, int n_ff, int ncols,
                        void* stream);
@@ -519,6 +521,84 @@ __global__ void __launch_bounds__(256) rdna_route_shared_kernel(const float* __r
     }
 }
 
+// STRATA_XTX_FUSE & 1024 / 2048 (local): up to two small BF16 matrices on the f32 activations and up to three Q8_0 matrices on their q8_1
+// image in one launch (the BF16 rows first: their chain is the longest).  epi 1: the GDN gates (gdn_ab_multi): segment 0 ->
+// softplus(a + dt) * ssm_a, segment 1 -> sigmoid(a).  A row's arithmetic does not depend on NC.
+struct SegMix {
+    const uint16_t* b[2]; float* yb[2]; int nb[2];
+    const Q80* w[3]; float* y[3]; int n[3];
+    const float* x; const Q81* xq; const float *dt, *sa;
+    int n_in, epi;
+};
+template <int NC>
+__global__ void __launch_bounds__(256) rdna_seg_mix_kernel(SegMix m) {
+    const int lane = threadIdx.x & 31, n_in = m.n_in;
+    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    if (row < m.nb[0] + m.nb[1]) {
+        const int sg = row >= m.nb[0] ? 1 : 0;
+        if (sg) row -= m.nb[0];
+        const uint2* __restrict__ w = reinterpret_cast<const uint2*>(m.b[sg] + (size_t) row * n_in) + lane;
+        const float4* __restrict__ x4 = reinterpret_cast<const float4*>(m.x) + lane;
+        const int steps = n_in / 128;
+#pragma unroll 4
+        for (int st = 0; st < steps; ++st) {
+            const uint2 q = w[st * 32];
+            const float w0 = __int_as_float((int) (q.x << 16)), w1 = __int_as_float((int) (q.x & 0xffff0000u));
+            const float w2 = __int_as_float((int) (q.y << 16)), w3 = __int_as_float((int) (q.y & 0xffff0000u));
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const float4 v = x4[(size_t) c * (n_in / 4) + st * 32];
+                acc[c] = fmaf(w3, v.w, fmaf(w2, v.z, fmaf(w1, v.y, fmaf(w0, v.x, acc[c]))));
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            float a = wsum32(acc[c]);
+            if (lane != 0) continue;
+            if (m.epi == 1) {
+                if (sg) a = 1.0f / (1.0f + __expf(-a));
+                else {
+                    const float v = a + m.dt[row];
+                    a = (v > 20.0f ? v : log1pf(__expf(v))) * m.sa[row];
+                }
+            }
+            m.yb[sg][(size_t) c * m.nb[sg] + row] = a;
+        }
+        return;
+    }
+    row -= m.nb[0] + m.nb[1];
+    int sg = 0;
+    while (sg < 3 && row >= m.n[sg]) row -= m.n[sg++];
+    if (sg == 3) return;
+    const int nb = n_in / 32, b_lane = lane >> 2, q_off = (lane & 3) * 8, steps = nb / 8;
+    const Q80* __restrict__ wr = m.w[sg] + (size_t) row * nb + b_lane;
+    const Q81* __restrict__ xr = m.xq + b_lane;
+#pragma unroll 2
+    for (int st = 0; st < steps; ++st) {
+        const Q80* wb = wr + st * 8;
+        const float wd = __half2float(wb->d);
+        const int q0 = (int) ld32_a2(wb->qs + q_off), q1 = (int) ld32_a2(wb->qs + q_off + 4);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81* xb = xr + (size_t) c * nb + st * 8;
+            const int* qp = reinterpret_cast<const int*>(xb->qs + q_off);
+            int d = dot4_s8(q0, qp[0], 0);
+            d = dot4_s8(q1, qp[1], d);
+            acc[c] = fmaf(wd * __low2float(xb->ds), (float) d, acc[c]);
+        }
+    }
+    float* __restrict__ y = m.y[sg];
+    const int n_out = m.n[sg];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = wsum32(acc[c]);
+        if (lane == 0) y[(size_t) c * n_out + row] = v;
+    }
+}
+
 bool arch_is_rdna3_or_4() {
     static int ok[64] = {};
     int dev = 0;
@@ -699,6 +779,33 @@ bool rdna_route_shared(const float* x, int n_in, const uint16_t* w_router, float
     return true;
 }
 
+bool rdna_seg_mix(const uint16_t* const* bw, float* const* by, const int* bn, int nbf, const void* const* w, float* const* y, const int* n_out,
+                  int nq8, const float* x, const void* xq, int n_in, int ncols, const float* dt, const float* ssm_a, void* stream) {
+    if (!rdna_q6k_enabled() || nbf < 1 || nbf > 2 || nq8 < 1 || nq8 > 3 || ncols < 1 || ncols > 8 || n_in <= 0 || (n_in % 256) != 0 ||
+        ((uintptr_t) x & 15u) != 0 || (dt == nullptr) != (ssm_a == nullptr) || (dt != nullptr && nbf != 2))
+        return false;
+    SegMix m{};
+    long long total = 0;
+    for (int i = 0; i < nbf; ++i) {
+        if (bw[i] == nullptr || by[i] == nullptr || bn[i] <= 0 || ((uintptr_t) bw[i] & 7u) != 0) return false;
+        m.b[i] = bw[i]; m.yb[i] = by[i]; m.nb[i] = bn[i]; total += bn[i];
+    }
+    for (int i = 0; i < nq8; ++i) {
+        if (w[i] == nullptr || y[i] == nullptr || n_out[i] <= 0) return false;
+        m.w[i] = static_cast<const Q80*>(w[i]); m.y[i] = y[i]; m.n[i] = n_out[i]; total += n_out[i];
+    }
+    m.x = x; m.xq = static_cast<const Q81*>(xq); m.dt = dt; m.sa = ssm_a; m.n_in = n_in; m.epi = dt != nullptr ? 1 : 0;
+    const unsigned blocks = (unsigned) ((total + 7) / 8);
+    cudaStream_t s = (cudaStream_t) stream;
+#define STRATA_SM_CASE(NC) case NC: rdna_seg_mix_kernel<NC><<<blocks, 256, 0, s>>>(m); break
+    switch (ncols) {
+        STRATA_SM_CASE(1); STRATA_SM_CASE(2); STRATA_SM_CASE(3); STRATA_SM_CASE(4);
+        STRATA_SM_CASE(5); STRATA_SM_CASE(6); STRATA_SM_CASE(7); STRATA_SM_CASE(8);
+    }
+#undef STRATA_SM_CASE
+    return true;
+}
+
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (!rdna_q6k_enabled() || ncols < 1 || ncols > 7 || (n_in % 32) != 0 || n_out <= 0) return false;
     const auto* wb = static_cast<const Q80*>(w);
@@ -727,6 +834,8 @@ bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, 
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q80_dpp_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q80_seg_mmvq(const void* const*, float* const*, const int*, int, const void*, int, int, void*) { return false; }
+bool rdna_seg_mix(const uint16_t* const*, float* const*, const int*, int, const void* const*, float* const*, const int*, int, const float*,
+                  const void*, int, int, const float*, const float*, void*) { return false; }
 bool rdna_route_shared(const float*, int, const uint16_t*, float*, int, const uint16_t*, float*, const void*, const void*, const void*,
                        float*, float*, int, int, void*) { return false; }
 

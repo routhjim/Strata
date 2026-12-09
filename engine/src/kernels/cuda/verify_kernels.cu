@@ -18,6 +18,7 @@
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
+#include <cfloat>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -2322,7 +2323,7 @@ inline int resident_plan_fast_mode() {
 }
 #endif
 template <int NT, bool AllowPartial = false>
-__global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+__device__ __forceinline__ void resident_plan_body(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
                                      uint32_t ring, volatile uint32_t* plan_err) {
@@ -2435,6 +2436,68 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         }
     }
 }
+template <int NT, bool AllowPartial = false>
+__global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+                                     int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+                                     long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
+                                     uint32_t ring, volatile uint32_t* plan_err) {
+    resident_plan_body<NT, AllowPartial>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring, plan_err);
+}
+
+#if defined(__HIPCC__)
+// local (STRATA_XTX_FUSE & 4096): native_router.cu's route_topk_logits<256, 8> (a wave per token) and the all-resident plan that reads its
+// ids, in one work-group
+__global__ void __launch_bounds__(256) xtx_route_plan_kernel(const float* __restrict__ logits, int32_t* ids, float* __restrict__ weights,
+                                                             int n_tok, const int32_t* __restrict__ res, const uint8_t* cache_base,
+                                                             const unsigned long long* slot_off, long long blob,
+                                                             int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err) {
+    constexpr int NE = 256, K = 8, V = NE / 32;
+    const int tk = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (tk < n_tok) {
+        const float* lg = logits + (size_t) tk * NE;
+        float values[V];
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            values[i] = lg[lane + i * 32];
+            if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        }
+        float sel_logit = -FLT_MAX, top0_logit = -FLT_MAX;
+#pragma unroll
+        for (int rank = 0; rank < K; ++rank) {
+            float best = values[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < V; ++i) {
+                if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+                const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            }
+            if (rank == 0) top0_logit = best;
+            if ((expert & 31) == lane) {
+#pragma unroll
+                for (int i = 0; i < V; ++i) {
+                    if (lane + i * 32 == expert) values[i] = -INFINITY;
+                }
+                ids[(size_t) tk * K + rank] = expert;
+            }
+            if (rank == lane) sel_logit = best;
+        }
+        const float w_raw = (lane < K) ? expf(sel_logit - top0_logit) : 0.0f;
+        float selected_sum = w_raw;
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
+        selected_sum = max(selected_sum, 6.103515625e-5f);
+        if (lane < K) weights[(size_t) tk * K + lane] = w_raw / selected_sum;
+    }
+    __threadfence();
+    __syncthreads();
+    resident_plan_body<256>(ids, n_tok * K, K, res, NE, cache_base, slot_off, blob, pl, capx, nullptr, 0, plan_err);
+}
+#endif
 
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
 // ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA only (the match-any kernels need sm_70+).
@@ -3653,6 +3716,20 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
             ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
     }
     check("resident_hits_plan");
+}
+bool xtx_route_plan(const float* logits, int32_t* ids, float* weights, int n_tok, const int32_t* res_layer, const uint8_t* cache_base,
+                    const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx, uint32_t* plan_err, void* stream) {
+#if defined(__HIPCC__)
+    if (n_tok < 1 || n_tok > 8 || res_layer == nullptr) return false;
+    xtx_route_plan_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx,
+                                                                (volatile uint32_t*) plan_err);
+    check("xtx_route_plan");
+    return true;
+#else
+    (void) logits; (void) ids; (void) weights; (void) n_tok; (void) res_layer; (void) cache_base; (void) slot_off; (void) blob; (void) plan;
+    (void) capx; (void) plan_err; (void) stream;
+    return false;
+#endif
 }
 bool plan_and_ring(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert, const uint8_t* cache_base,
                    const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx, const float* x, int64_t nx,

@@ -1442,5 +1442,8 @@ if(TARGET strata_kernels)   # local benches, not upstream
   add_executable(rdna_seg_bench EXCLUDE_FROM_ALL src/kernels/rdna_seg_bench.cpp)
   target_include_directories(rdna_seg_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(rdna_seg_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(xtx_expert_bench EXCLUDE_FROM_ALL src/kernels/xtx_expert_bench.cpp)
+  target_include_directories(xtx_expert_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(xtx_expert_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 endif()
 endmacro()

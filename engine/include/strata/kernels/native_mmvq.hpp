@@ -193,4 +193,8 @@ bool rdna_q80_seg_mmvq(const void* const* w, float* const* y, const int* n_out, 
 bool rdna_route_shared(const float* x, int n_in, const uint16_t* w_router, float* logits, int n_expert, const uint16_t* w_gate_inp,
                        float* sg, const void* xq, const void* w_gate, const void* w_up, float* gate, float* up, int n_ff, int ncols,
                        void* stream);
+/// local (HIP, STRATA_XTX_FUSE & 1024 / 2048): BF16 matrices by[i] = [ncols][bn[i]] on x and Q8_0 matrices y[i] = [ncols][n_out[i]] on xq
+/// (x's q8_1 rows), one launch.  dt, ssm_a != nullptr: by[0] / by[1] are the GDN gate / beta (gdn_ab_multi).  false: not taken.
+bool rdna_seg_mix(const uint16_t* const* bw, float* const* by, const int* bn, int nbf, const void* const* w, float* const* y, const int* n_out,
+                  int nq8, const float* x, const void* xq, int n_in, int ncols, const float* dt, const float* ssm_a, void* stream);
 } // namespace strata::kernels
