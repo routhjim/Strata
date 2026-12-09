@@ -289,14 +289,15 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
     }
 }
-#if !defined(__HIPCC__)
+#if 1   // also on HIP (STRATA_PF_COMBINE16, DM16 = true)
 // K9-C2 (STRATA_PF_FUSE_COMBINE_WRITE / STRATA_PF_FUSE_INJECT): 1-block-per-token deterministic HC write + next norm.
 // - Reads bo ONCE (instead of HC=4x) when FUSE_COMBINE=false.
 // - Fuses moe_combine directly into bo_v[GRW_PER4] registers when FUSE_COMBINE=true (0 bo DRAM traffic; bit-exact
 //   with moe_combine4_kernel + gr_write_norm_rs_kernel when DM_BF16=false).
 // - Fuses next-half HC inject dot product (xn16 @ w_inj^T) when FUSE_INJ=true (0 atomics, 0 memsets, 0 xn16 re-read).
 // Reloads xv from xs[N] (already in SMEM for exact scalar ss order) after block_sum to keep regs <= 48 and STACK:0.
-template <bool FUSE_INJ, bool FUSE_COMBINE>
+// DM16: the down rows are FP16 (STRATA_PF_DM16), each converted as moe_combine16_kernel does, the same fmaf order
+template <bool FUSE_INJ, bool FUSE_COMBINE, bool DM16 = false>
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
 __global__ void __launch_bounds__(256) gr_write_norm_rs_tok_kernel(
 #else
@@ -304,7 +305,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
 #endif
     float* __restrict__ R,
     const float* __restrict__ bo,
-    const float* __restrict__ dm_ptr,
+    const void* __restrict__ dm_ptr,
     const int32_t* __restrict__ slot,
     const float* __restrict__ moe_w,
     const float* __restrict__ shared,
@@ -348,12 +349,20 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
         auto accum_expert = [&](int e) {
             const float we = s_w[e];
             const int64_t r = s_row[e];
-            const float4* dm4 = reinterpret_cast<const float4*>(dm_ptr + r * N);
 #pragma unroll
             for (int k = 0; k < GRW_PER4; ++k) {
                 const int d4 = tid + k * 256;
                 if (d4 < N4) {
-                    const float4 v = __ldg(dm4 + d4);
+                    float4 v;
+                    if constexpr (DM16) {
+                        const uint2 raw = *(reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(dm_ptr) + r * N) + d4);
+                        v = make_float4(__half2float(__ushort_as_half((unsigned short) (raw.x & 0xffffu))),
+                                        __half2float(__ushort_as_half((unsigned short) (raw.x >> 16))),
+                                        __half2float(__ushort_as_half((unsigned short) (raw.y & 0xffffu))),
+                                        __half2float(__ushort_as_half((unsigned short) (raw.y >> 16))));
+                    } else {
+                        v = __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(dm_ptr) + r * N) + d4);
+                    }
                     bo_v[k].x = fmaf(we, v.x, bo_v[k].x);
                     bo_v[k].y = fmaf(we, v.y, bo_v[k].y);
                     bo_v[k].z = fmaf(we, v.z, bo_v[k].z);
@@ -3479,6 +3488,41 @@ __global__ void __launch_bounds__(256) bf16_dot_rows_kernel(const uint16_t* __re
     if (lane == 0) y[t] = sum;
 }
 #endif
+#if defined(__HIPCC__)
+// STRATA_PF_SG_DOT on HIP: bf16_dot_rows_kernel as is (one 32-lane group a token, the weight row in LDS) instead of
+// a one-column hipBLASLt GEMM over the whole chunk
+__global__ void __launch_bounds__(256) bf16_dot_rows_hip_kernel(const uint16_t* __restrict__ x16,
+                                                                const uint16_t* __restrict__ w16,
+                                                                float* __restrict__ y, int64_t T) {
+    static_assert((N & 7) == 0, "bf16_dot_rows_hip_kernel requires N to be a multiple of 8");
+    constexpr int N8 = N / 8;
+    __shared__ __align__(16) uint4 sw[N8];
+    const int tid = threadIdx.x;
+    const uint4* w4 = reinterpret_cast<const uint4*>(w16);
+    for (int i = tid; i < N8; i += 256) sw[i] = w4[i];
+    __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31;
+    const int64_t t = (int64_t) blockIdx.x * 8 + warp;
+    if (t >= T) return;
+    const uint4* xr = reinterpret_cast<const uint4*>(x16 + t * N);
+    float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+    for (int i = lane; i < N8; i += 32) {
+        const uint4 xv = xr[i];
+        const uint4 wv = sw[i];
+        acc0 = fmaf(__uint_as_float(xv.x << 16), __uint_as_float(wv.x << 16), acc0);
+        acc1 = fmaf(__uint_as_float(xv.x & 0xffff0000u), __uint_as_float(wv.x & 0xffff0000u), acc1);
+        acc0 = fmaf(__uint_as_float(xv.y << 16), __uint_as_float(wv.y << 16), acc0);
+        acc1 = fmaf(__uint_as_float(xv.y & 0xffff0000u), __uint_as_float(wv.y & 0xffff0000u), acc1);
+        acc0 = fmaf(__uint_as_float(xv.z << 16), __uint_as_float(wv.z << 16), acc0);
+        acc1 = fmaf(__uint_as_float(xv.z & 0xffff0000u), __uint_as_float(wv.z & 0xffff0000u), acc1);
+        acc0 = fmaf(__uint_as_float(xv.w << 16), __uint_as_float(wv.w << 16), acc0);
+        acc1 = fmaf(__uint_as_float(xv.w & 0xffff0000u), __uint_as_float(wv.w & 0xffff0000u), acc1);
+    }
+    const float sum = warp_sum(acc0 + acc1);
+    if (lane == 0) y[t] = sum;
+}
+#endif
 }  // namespace
 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
@@ -3611,7 +3655,8 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 }
 bool pf_fuse_combine_write_on() {
 #if defined(__HIPCC__)
-    return false;
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_COMBINE16"); return v && v[0] == '1'; }();
+    return on;
 #else
     static const int env = [] {
         const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
@@ -3685,6 +3730,24 @@ bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot
     check("gr_combine_f32_write_norm_rs");
     return true;
 #endif
+}
+// STRATA_PF_COMBINE16 (HIP): gr_combine_f32_write_norm_rs on FP16 down rows (STRATA_PF_DM16): the combine of
+// moe_combine16, the HC write and the next half's norm in one pass, one block a token
+bool gr_combine16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
+                                const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
+                                uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+    if (T <= 0) return false;
+    const int64_t eff_ldx = ldx ? ldx : D;
+    if constexpr ((N & 3) != 0) return false;
+    if ((eff_ldx & 3) != 0 ||
+        (((uintptr_t) R | (uintptr_t) shared | (uintptr_t) w_norm_next) & 15u) != 0 || (((uintptr_t) Dm16) & 7u) != 0 ||
+        (((uintptr_t) xn16) & 7u) != 0 || (xn16_lo != nullptr && (((uintptr_t) xn16_lo) & 7u) != 0)) return false;
+    gr_write_norm_rs_tok_kernel<false, true, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        R, nullptr, Dm16, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
+        eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
+    check("gr_combine16_write_norm_rs");
+    return true;
 }
 bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_t* slot, const float* w,
                                          const float* shared, const float* sg, const float* inj, int64_t inj_ld,
@@ -4105,8 +4168,10 @@ void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void*
 }
 bool bf16_dot_rows(const uint16_t* x16, const uint16_t* w16, float* y, int64_t T, void* stream) {
 #if defined(__HIPCC__)
-    (void) x16; (void) w16; (void) y; (void) T; (void) stream;
-    return false;
+    if (T <= 0 || (N & 7) != 0 || (((uintptr_t) x16 | (uintptr_t) w16) & 15u) != 0) return false;
+    bf16_dot_rows_hip_kernel<<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x16, w16, y, T);
+    check("bf16_dot_rows");
+    return true;
 #else
     if (T <= 0 || (N & 7) != 0 || (((uintptr_t) x16 | (uintptr_t) w16) & 15u) != 0) return false;
     bf16_dot_rows_kernel<<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x16, w16, y, T);

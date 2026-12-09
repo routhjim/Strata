@@ -47,6 +47,11 @@ bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot
                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
                                   float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
                                   uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
+/// STRATA_PF_COMBINE16 (HIP): the same on FP16 down rows (STRATA_PF_DM16); false when it cannot run.
+bool gr_combine16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
+                                const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
+                                uint16_t* xn16_lo, int64_t ldx, bool f16img);
 /// CUDA: gr_combine_f32_write_norm_rs + fused next-half HC inject dot product into inj_next_out [T, HC].
 bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_t* slot, const float* w,
                                          const float* shared, const float* sg, const float* inj, int64_t inj_ld,
