@@ -769,6 +769,107 @@ __global__ void __launch_bounds__(S * RG) gdn_out_norm_kernel(const float* __res
     }
 }
 
+#if defined(__HIPCC__)
+// STRATA_XTX_FUSE & 65536 (local): gdn_conv_l2_multi_kernel, gdn_step_split_kernel<true> (state read only) and gdn_out_norm_kernel<true> in one
+// launch.  A block holds 32 state columns of one head: it computes its head's q / k and its own v columns itself (a depthwise conv: no other
+// block's work is needed; hbuf is still written, the commit reads it).  The norm needs all 128 columns: the head's LAST block to finish does it
+// (an atomic count), so no block waits for another.
+__device__ unsigned g_xtx_gdn_cnt[256];   // zero at load; each launch leaves it zero.  One user at a time: the main model's decode windows
+__global__ void __launch_bounds__(GS_COLS * RG) xtx_gdn_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
+                                                               const float* __restrict__ w, float* __restrict__ hbuf, int C,
+                                                               const float* __restrict__ state, const float* __restrict__ gate,
+                                                               const float* __restrict__ beta, const float* __restrict__ z,
+                                                               const float* __restrict__ gamma, float eps, float* y, int h_k, int h_v,
+                                                               int T, GdnQ81* __restrict__ xq) {
+    __shared__ float sk[S], sq[S], pq[RG], pk[RG];
+    __shared__ float red[RG][GS_COLS], red_o[RG][GS_COLS];
+    __shared__ int last;
+    const int head = blockIdx.x, lc = threadIdx.x, col = blockIdx.y * GS_COLS + lc, rg = threadIdx.y, tid = rg * GS_COLS + lc;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v), qk = S * h_k, value_dim = S * h_v;
+    const int cq = qh * S + tid, ck = qk + qh * S + tid, cv = 2 * qk + head * S + col;
+    auto conv = [&](int c, int t) {   // gdn_conv_l2_body's expression
+        float win[3];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int src = t + j;
+            win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+        }
+        const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
+        float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+        return sum / (1.0f + __expf(-sum));
+    };
+    float s[RPG];
+    const float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    for (int t = 0; t < T; ++t) {
+        float yq = conv(cq, t), yk = conv(ck, t);
+        const float yv = conv(cv, t);
+        float ssq = yq * yq, ssk = yk * yk;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) { ssq += __shfl_xor_sync(0xffffffffu, ssq, o); ssk += __shfl_xor_sync(0xffffffffu, ssk, o); }
+        if (lc == 0) { pq[rg] = ssq; pk[rg] = ssk; }
+        __syncthreads();
+        yq *= rsqrtf(pq[0] + pq[1] + pq[2] + pq[3] + eps);
+        yk *= rsqrtf(pk[0] + pk[1] + pk[2] + pk[3] + eps);
+        sq[tid] = yq;
+        sk[tid] = yk;
+        float* ht = hbuf + (size_t) t * C;
+        if (blockIdx.y == 0) { ht[cq] = yq; ht[ck] = yk; }
+        if (rg == 0) ht[cv] = yv;
+        __syncthreads();
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][lc] = kv;
+        __syncthreads();
+        const float kv_col = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
+        const float delta = (yv - g * kv_col) * beta[(size_t) t * h_v + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        red_o[rg][lc] = o;
+        __syncthreads();
+        if (rg == 0)
+            y[(size_t) t * value_dim + head * S + col] = (red_o[0][lc] + red_o[1][lc] + red_o[2][lc] + red_o[3][lc]) * rsqrtf((float) S);
+    }
+    __threadfence();   // this block's columns before its count
+    __syncthreads();
+    if (tid == 0) {
+        last = __hip_atomic_fetch_add(g_xtx_gdn_cnt + head, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == (unsigned) (S / GS_COLS - 1);
+        if (last) __hip_atomic_store(g_xtx_gdn_cnt + head, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();   // the other blocks' columns
+#pragma clang loop unroll(disable)
+    for (int t = 0; t < T; ++t) {   // gdn_out_norm_kernel<true>, one thread a column
+        const size_t at = (size_t) t * value_dim + head * S + tid;
+        const float oc = reinterpret_cast<volatile float*>(y)[at];
+        float sq_part;
+        {
+#pragma clang fp contract(off)
+            sq_part = oc * oc;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o);
+        }
+        if (lc == 0) pq[rg] = sq_part;
+        __syncthreads();
+        const float ss = pq[0] + pq[1] + pq[2] + pq[3];
+        const float scale = rsqrtf(ss / (float) S + eps);
+        const float yv = oc * scale * gamma[tid] * (1.0f / (1.0f + __expf(-z[at])));
+        y[at] = yv;
+        gdn_q8_1_store(xq, at, yv);
+        __syncthreads();
+    }
+}
+#endif
+
 #if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T >= 16
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 #define STRATA_GDN_PDL_RESTRICT
@@ -1717,6 +1818,23 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
     gdn_conv_l2_multi_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
         const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
     check("gdn_conv_l2_multi");
+}
+
+bool xtx_gdn_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, const float* state, const float* gate,
+                   const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* xq, void* stream) {
+#if defined(__HIPCC__)
+    if (!history || !qkv || !conv_w || !h || !state || !gate || !beta || !z || !gamma || !y || !xq || h_k <= 0 || h_v % h_k || h_v > 256 ||
+        n_tok < 1 || n_tok > 8 || channels != S * (2 * h_k + h_v))
+        return false;
+    xtx_gdn_kernel<<<dim3((unsigned) h_v, S / GS_COLS), dim3(GS_COLS, RG), 0, (cudaStream_t) stream>>>(
+        history, qkv, conv_w, h, channels, state, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, (GdnQ81*) xq);
+    check("xtx_gdn_multi");
+    return true;
+#else
+    (void) history; (void) qkv; (void) conv_w; (void) h; (void) channels; (void) state; (void) gate; (void) beta; (void) z; (void) gamma;
+    (void) eps; (void) y; (void) h_k; (void) h_v; (void) n_tok; (void) xq; (void) stream;
+    return false;
+#endif
 }
 
 void gdn_conv_l2_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h,

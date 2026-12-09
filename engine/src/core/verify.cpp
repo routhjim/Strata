@@ -2403,6 +2403,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!side_proj && !z_done) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
 #endif
                 stamp(l, 2, grp);
+#if defined(STRATA_USE_HIP)   // the conv, the recurrence and the output norm in one launch (below, where the recurrence runs)
+                const bool xgdn = (xtx_fuse() & 65536) != 0 && n > 1 && n <= 8 && tb == 0 && !batch_rec_ && !tree_rec_ && !fuse_ab && !self_commit &&
+                                  g_qfuse() && C == (int64_t) g.ssm_state_size * (2 * HK + HV);
+#else
+                const bool xgdn = false;
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
                 if (batch_rec_ && g_batch_gdn_groups && te - tb <= (nv8211_batch_wide() ? (int) strata::kernels::kVerifyMaxT : 8)) {
                     strata::kernels::GdnConvGroups cg;
@@ -2442,7 +2448,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                       (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                       (int) HV, cs);
-                else
+                else if (!xgdn)
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
                                   self_commit);
                 stamp(l, 3, grp);
@@ -2588,6 +2594,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 {
                     ss.flush_gdn_deferred_layer(gi, cs);
+                    if (xgdn) {
+                        if (!strata::kernels::xtx_gdn_multi(conv, qkv, (const float*) wc->data, hb, (int) C, state, gate, beta, z_,
+                                                            (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, n, (void*) xq_, cs)) {
+                            err = "verify: the one-launch GDN declined (STRATA_XTX_FUSE & 65536)";
+                            return false;
+                        }
+                    } else
                     gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                         (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
                 }
@@ -3002,6 +3015,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                                               nullptr, nullptr, cs);
                 }
 #endif
+                bool nr3 = false;   // STRATA_XTX_FUSE & 131072: k, q and the indexer's query normed and rotated here, in one launch
+#if defined(STRATA_USE_HIP)
+                if ((xtx_fuse() & 131072) != 0 && q_seg_done && idx_seg_done && native_qsa_enabled() && native_rope_enabled() && !st.kv_rot &&
+                    !st.kv_hybrid && !tree_rec_ && (qb || n == 1) && s.n_rot == 64 && (HD == 128 || HD == 256) && (ID == 128 || ID == 256)
+#ifdef STRATA_WITH_LOOP
+                    && !has_qsa_l
+#endif
+                ) {
+                    const strata::kernels::NormRopeSeg sk{kcur_ + tb * NKV * HD, (int) HD, (const float*) wkn->data, kcur_ + tb * NKV * HD,
+                                                          (int) (n * NKV), (int) HD, qb ? pos_k + tb * NKV : pos_ + tb * NH};
+                    const strata::kernels::NormRopeSeg sq{qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
+                                                          qcur_ + tb * NH * HD, (int) (n * NH), (int) HD, pos_ + tb * NH};
+                    const strata::kernels::NormRopeSeg si{qidx_ + tb * IQ * ID, (int) ID, (const float*) wiqn->data, qidx_ + tb * IQ * ID,
+                                                          (int) (n * IQ), (int) ID, qb ? pos_i + tb * IQ : pos_ + tb * NH};
+                    strata::kernels::native_qsa_norm_rope_segs(sq, sk, si, (int) s.n_rot, EPS, rope_scaling(), cs);
+                    nr3 = true;
+                }
+#endif
                 if (!sidem && !idx_seg_done) idx_key(cs);
                 stamp(l, 7, grp);
 #if defined(STRATA_USE_HIP)
@@ -3025,7 +3056,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   LoopTarget::kQsaV, n, cs);
                 }
 #endif
-                if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
+                if (nr3) {}
+                else if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
                     fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
@@ -3138,8 +3170,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (qbr) {
                     join(1);   // the indexer query, for the block scores
                 } else {
-                    if (!side_proj && !q_chain(cs)) return false;
-                    if (!sidem) idx_query(cs);
+                    if (!nr3 && !side_proj && !q_chain(cs)) return false;
+                    if (!nr3 && !sidem) idx_query(cs);
                 }
                 stamp(l, 10, grp);
                 if (stream_opt_ok) {
@@ -3332,6 +3364,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                bool gate_q = false;
+#if defined(STRATA_USE_HIP)
+                gate_q = (xtx_fuse() & 262144) != 0 && native_qsa_enabled() && HD % 32 == 0
+#ifdef STRATA_WITH_LOOP
+                         && !has_qsa_l
+#endif
+                    ;
+#endif
+                if (gate_q) {
+                    strata::kernels::native_qsa_gate_quantize(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, xq_, (int) (n * NH), (int) HD, cs);
+                    il_ready = false;
+                } else
                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
                                               (int) (n * NH), (int) HD, cs);
                 else
@@ -3343,7 +3387,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
                 }
                 stamp(l, 14, grp);
-                quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                if (!gate_q) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)

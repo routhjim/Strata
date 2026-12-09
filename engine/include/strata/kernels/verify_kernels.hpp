@@ -171,6 +171,9 @@ void gpu_noop(void* stream);
 /// pair): the strided device-to-device cudaMemcpy2DAsync as a kernel, so the window's chain stays kernel to kernel.
 /// w and src_w multiples of 4 floats, both pointers 16-byte aligned.
 void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, int64_t src_w, void* stream);
+/// local (HIP, STRATA_XTX_FUSE & 65536): gdn_conv_l2_multi + gdn_step_norm_multi (read-only state, every row's output and its q8_1) in one launch
+bool xtx_gdn_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, const float* state, const float* gate,
+                   const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* xq, void* stream);
 
 // ---- perf-review E-6: a layer whose routed experts are all in VRAM needs nothing from the host
 /// One group's plan, built on the device when every routed expert of its n*k entries is resident: the host pool's

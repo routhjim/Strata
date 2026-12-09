@@ -200,6 +200,26 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
+// STRATA_XTX_FUSE & 262144 (local): native_qsa_gate_apply and native_quantize_q8_1 of its rows in one launch
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void qsa_gate_quantize_kernel(const float* __restrict__ attn, const float* __restrict__ q_full, Q81Block* __restrict__ y,
+                                         int n_in, int head_dim) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n_in) return;
+    const int head = i / head_dim, channel = i % head_dim;
+    const float raw = q_full[(size_t) head * 2 * head_dim + head_dim + channel];
+    const float xi = attn[i] * (1.0f / (1.0f + expf(-raw)));
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);
+    const int8_t q = q8_1_quant(xi, d, amax);
+    y[i / Q8K].qs[i % Q8K] = q;
+    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
 __device__ __forceinline__ float q5_q8_dot_impl(
     const int* __restrict__ vl, const int* __restrict__ vh, const int* __restrict__ u,
@@ -3352,6 +3372,14 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     launch_pdl(native_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream), x,
                static_cast<Q81Block*>(x_q8_1), n_total);
+    launch_check();
+}
+
+void native_qsa_gate_quantize(const float* attn, const float* q_full, void* x_q8_1, int n_head, int head_dim, void* stream) {
+    const int n = n_head * head_dim;
+    if (!attn || !q_full || !x_q8_1 || !stream || n <= 0 || head_dim % Q8K != 0) throw std::invalid_argument("native_qsa_gate_quantize: invalid arguments");
+    qsa_gate_quantize_kernel<<<(unsigned) ((n + QUANT_THREADS - 1) / QUANT_THREADS), QUANT_THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
+        attn, q_full, static_cast<Q81Block*>(x_q8_1), n, head_dim);
     launch_check();
 }
 
