@@ -23026,7 +23026,7 @@ int main(int argc, char** argv) {
             // is cheaper to read again than the extra part costs (~0.3 s).
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
-            // local: STRATA_CKPT_SHORT=N: a prompt of 128 .. N - 1 tokens read from token 0 keeps no turn checkpoint (the copy and the separate
+            // STRATA_CKPT_SHORT=N: a prompt of 128 .. N - 1 tokens read from token 0 keeps no turn checkpoint (the copy and the separate
             // read of the turn's header cost ~20 ms of a 160 ms read on an RX 7900 XTX; re-reading one this short costs little more)
             static const int64_t ckpt_short = [] { const char* e = std::getenv("STRATA_CKPT_SHORT"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
             if (resume == 0 && n < ckpt_short && turn_at >= 128) turn_at = -1;

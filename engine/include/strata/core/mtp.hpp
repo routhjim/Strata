@@ -347,7 +347,7 @@ private:
     float chain_prob_[8] = {};
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
-    // local (HIP, STRATA_XTX_FUSE & 512): fewer launches per draft step.  hc8_: the three hyper-connection reads' down / up matrices as
+    // HIP (STRATA_XTX_FUSE & 512): fewer launches per draft step.  hc8_: the three hyper-connection reads' down / up matrices as
     // int8 codes + one fp32 scale per 32 (the main model's STRATA_HC_REQ8 form); fz_: q8 counters [n_embd/32], then gate, up [n_ff], sg
     uint8_t* hc8_ = nullptr;
     std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> hc8_off_;   ///< tensor -> (codes, scales) offsets in hc8_

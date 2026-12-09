@@ -1438,7 +1438,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set(STRATA_CUDA_TESTS ON)
   endif()
 endif()
-if(TARGET strata_kernels)   # local benches, not upstream
+if(TARGET strata_kernels)   # RX 7900 XTX benches
   add_executable(rdna_seg_bench EXCLUDE_FROM_ALL src/kernels/rdna_seg_bench.cpp)
   target_include_directories(rdna_seg_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(rdna_seg_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})

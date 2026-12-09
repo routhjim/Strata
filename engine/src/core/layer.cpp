@@ -796,7 +796,7 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
-// local: STRATA_ROPE_HOST=1 keeps the rope cos/sin table (256 MiB at 1M cells) in pinned RAM the card can read. The native rope and
+// STRATA_ROPE_HOST=1 keeps the rope cos/sin table (256 MiB at 1M cells) in pinned RAM the card can read. The native rope and
 // indexer kernels compute their angles and never read it; a path that does read it still gets the same values, over PCIe.
 static bool rope_table_on_host() {
     static const bool on = [] { const char* e = std::getenv("STRATA_ROPE_HOST"); return e != nullptr && e[0] == '1'; }();

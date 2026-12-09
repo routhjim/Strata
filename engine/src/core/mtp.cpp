@@ -307,7 +307,7 @@ static bool xtx_mtp_fuse() {
 #endif
 }
 
-// STRATA_XTX_FUSE & 512 (local): the int8 hyper-connection matrices and the small buffers of the fused draft step
+// STRATA_XTX_FUSE & 512: the int8 hyper-connection matrices and the small buffers of the fused draft step
 bool MtpDrafter::make_fuse(const std::vector<uint8_t>& blob, std::string& err) {
     auto al = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
     std::vector<const Tensor*> todo;

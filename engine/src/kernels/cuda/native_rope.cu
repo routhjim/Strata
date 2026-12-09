@@ -136,7 +136,7 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
     norm_rope_body<TAB>(blockIdx.x, x, in_stride, gamma, out, n_cols, n_rot, epsilon, theta_scale, freq_scale, corr_low, corr_high,
                         ext_factor, mscale, positions, mtab, rt);
 }
-// STRATA_XTX_FUSE & 131072 (local): up to three such row sets (the keys, the queries, the indexer's queries) in one launch
+// STRATA_XTX_FUSE & 131072: up to three such row sets (the keys, the queries, the indexer's queries) in one launch
 template <bool TAB>
 __global__ void norm_rope_segs_kernel(NormRopeSeg a, NormRopeSeg b, NormRopeSeg c, int n_rot, float epsilon, float theta_scale, float freq_scale,
                                       float corr_low, float corr_high, float ext_factor, float mscale, const int32_t* mtab, RopeTab rt) {

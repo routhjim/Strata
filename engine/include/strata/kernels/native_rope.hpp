@@ -28,7 +28,7 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
 /// CUDA build it is on unless STRATA_NO_NORM_ROPE=1; on the HIP build it is off until the AMD parity check passes there
 /// (rope_parity check 6) and only STRATA_NORM_ROPE=1 turns it on.
 bool native_norm_rope_usable(int head_dim, int n_rot);
-/// local (STRATA_XTX_FUSE & 131072): native_qsa_rms_norm_rope over three row sets in one launch
+/// (STRATA_XTX_FUSE & 131072): native_qsa_rms_norm_rope over three row sets in one launch
 struct NormRopeSeg { const float* x; int in_stride; const float* gamma; float* out; int rows, n_cols; const int* positions; };
 void native_qsa_norm_rope_segs(const NormRopeSeg& a, const NormRopeSeg& b, const NormRopeSeg& c, int n_rot, float epsilon,
                                const RopeScaling& scaling, void* stream);

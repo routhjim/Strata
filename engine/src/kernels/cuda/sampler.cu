@@ -995,7 +995,7 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
     }
 }
 
-/// STRATA_GUMBEL_FAST (local, with STRATA_SPEC_GUMBEL=1): a draft's Gumbel-max pick in ONE launch, single precision.  The draft is checked
+/// STRATA_GUMBEL_FAST (with STRATA_SPEC_GUMBEL=1): a draft's Gumbel-max pick in ONE launch, single precision.  The draft is checked
 /// against the target's own exact pick, so this only has to agree with it often: score = logit / T - log E(seed, counter, token id) with
 /// the target's noise; every block keeps its 4 best scores, its largest logit and its partition sum, and the last block to arrive drops
 /// what the target's cuts would drop (logit below max + log(cut)) and picks.  No penalties (a penalised request only drafts worse).

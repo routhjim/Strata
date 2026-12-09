@@ -124,7 +124,7 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
 /// wait_flag_ge launch it replaces is one dependent kernel node, ~2.4 us on a gfx1201 graph).
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
                                  int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream);
-/// local (STRATA_XTX_FUSE & 4): the rows NOT in hit_rows[0, *count) copied from mapped memory; the hit rows are left as they are
+/// (STRATA_XTX_FUSE & 4): the rows NOT in hit_rows[0, *count) copied from mapped memory; the hit rows are left as they are
 /// (the VRAM experts wrote them).  flag != nullptr: spins on *flag >= value first.
 void copy_miss_rows_from_mapped(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream);

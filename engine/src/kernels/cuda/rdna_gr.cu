@@ -487,7 +487,7 @@ __global__ void __launch_bounds__(TH) rdna_gr_up(RdnaGr m) {
     up_body<T, Q8, A8>(m, blockIdx.x);
 }
 
-// ---- STRATA_XTX_FUSE & 4194304 (local): down_a8_body / up_body with their memory reads side by side instead of one token after another.
+// ---- STRATA_XTX_FUSE & 4194304: down_a8_body / up_body with their memory reads side by side instead of one token after another.
 // The same arithmetic in the same order.  down: every token's inputs are loaded at once, the squares come from those same values, and the
 // inject rows have as many blocks as they need for one pass (2 -> 3 passes of one block at 5 tokens).  up: the partial sums of every token are
 // loaded at once; UX = 32 columns a block (512 threads) also makes the q8_1 tail the block's own (no meeting of two blocks).
@@ -832,13 +832,11 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
                 return;
             }
         }
-        if constexpr (kGrX) {   // 4194304: both halves; 8388608: up in 16-column blocks; 16777216: down only
+        if constexpr (kGrX) {
             if ((gr_xtx() & 4194304) != 0) {
                 rdna_gr_down_x<T, 2><<<dim3(LR / (2 * WV) + (HC * T + WV - 1) / WV, 2 * HC), TH, 0, st>>>(m);
                 if (sb) gpu_stamp(sb, si + 1, st);
-                if ((gr_xtx() & 16777216) != 0) rdna_gr_up<T, true, true><<<UB, TH, 0, st>>>(m);
-                else if ((gr_xtx() & 8388608) != 0) rdna_gr_up_x<T, 16><<<N / 16, 256, 0, st>>>(m);
-                else rdna_gr_up_x<T, 32><<<N / 32, 512, 0, st>>>(m);
+                rdna_gr_up_x<T, 32><<<N / 32, 512, 0, st>>>(m);
                 return;
             }
         }

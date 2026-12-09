@@ -200,7 +200,7 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
-// STRATA_XTX_FUSE & 262144 (local): native_qsa_gate_apply and native_quantize_q8_1 of its rows in one launch
+// STRATA_XTX_FUSE & 262144: native_qsa_gate_apply and native_quantize_q8_1 of its rows in one launch
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void qsa_gate_quantize_kernel(const float* __restrict__ attn, const float* __restrict__ q_full, Q81Block* __restrict__ y,
                                          int n_in, int head_dim) {

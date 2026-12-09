@@ -171,11 +171,7 @@ void gpu_noop(void* stream);
 /// pair): the strided device-to-device cudaMemcpy2DAsync as a kernel, so the window's chain stays kernel to kernel.
 /// w and src_w multiples of 4 floats, both pointers 16-byte aligned.
 void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, int64_t src_w, void* stream);
-/// local (HIP, STRATA_XTX_FUSE & 65536): gdn_conv_l2_multi + gdn_step_norm_multi (read-only state, every row's output and its q8_1) in one launch
-bool xtx_gdn_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, const float* state, const float* gate,
-                   const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* xq, void* stream,
-                   bool conv = true);
-/// local (HIP, STRATA_XTX_FUSE & 2097152): rdna_route_shared + xtx_route_plan in one launch
+/// HIP (STRATA_XTX_FUSE & 2097152): rdna_route_shared + xtx_route_plan in one launch
 bool xtx_route_shared_plan(const float* x, int n_in, const uint16_t* w_router, float* logits, const uint16_t* w_gate_inp, float* sg, const void* xq,
                            const void* w_gate, const void* w_up, float* gate, float* up, int n_ff, int n_tok, int32_t* ids, float* weights,
                            const int32_t* res_layer, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
@@ -209,10 +205,10 @@ void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvo
 /// Partial-VRAM on-device hit plan (`STRATA_VERIFY_DEVICE_HITS=1`, `--pcie-frac 0`, CUDA / HIP): groups only the
 /// resident routed experts (`res_layer[e] >= 0`) in first-occurrence routing order into `plan` (`counts = {hit_groups,
 /// hit_entries, 0}`), matching `expert_pool_dispatch_multi` when `fetches == 0` without waiting on `m_flagA_`/`m_flagB_`.
-/// local (HIP, STRATA_XTX_FUSE & 4096): native_router_topk_logits + resident_plan (every expert resident), one launch. false: not taken.
+/// HIP (STRATA_XTX_FUSE & 4096): native_router_topk_logits + resident_plan (every expert resident), one launch. false: not taken.
 bool xtx_route_plan(const float* logits, int32_t* ids, float* weights, int n_tok, const int32_t* res_layer, const uint8_t* cache_base,
                     const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx, uint32_t* plan_err, void* stream);
-/// local (HIP, STRATA_XTX_FUSE & 128): resident_hits_plan + doorbell_publish_res in one launch. false: not taken.
+/// HIP (STRATA_XTX_FUSE & 128): resident_hits_plan + doorbell_publish_res in one launch. false: not taken.
 bool plan_and_ring(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert, const uint8_t* cache_base,
                    const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx, const float* x, int64_t nx,
                    float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream);

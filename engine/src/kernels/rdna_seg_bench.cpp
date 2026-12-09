@@ -1,4 +1,4 @@
-// rdna_seg_bench (local): Q8_0 projections of Qwen4-35B-A3B's decode window, separate launches vs one segmented launch.
+// rdna_seg_bench: Q8_0 projections of Qwen4-35B-A3B's decode window, separate launches vs one segmented launch.
 // Checks rdna_q80_seg_mmvq (the same bits for every NC and every segment; close to native_mmvq), then times both over
 // >= BENCH_MB of weight copies (default 160) so nothing sits in the 96 MB Infinity Cache.
 #include "strata/kernels/native_mmvq.hpp"

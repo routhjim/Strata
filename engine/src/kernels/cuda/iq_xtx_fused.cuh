@@ -1,7 +1,5 @@
-// iq_xtx_fused.cuh (local, HIP; generated from iq_kernels.cu's native_gu_fused_kernel and native_down_lds_kernel, whose text it repeats as
-// inline bodies): one layer's routed experts in one launch.  The down work-groups follow the gate/up ones in the same dispatch and wait for
-// their own expert's 16 gate/up groups.  Work-groups start in index order, so what a down group waits for is already running; a wait of
-// 1.5 s traps (the engine stops rather than answer from half-computed experts).  The arithmetic is the two kernels' own.
+// iq_xtx_fused.cuh (HIP, gfx11): the routed experts' gate/up and down kernels (native_gu_fused_kernel and native_down_lds_kernel of
+// iq_kernels.cu, whose text it repeats as inline bodies) compiled for at least 12 waves a SIMD, and the small steps that ride in their launches.
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && STRATA_EXP_LAYOUTS
 namespace {
 template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
@@ -445,47 +443,7 @@ __device__ __forceinline__ void xtx_down_body(const int xBX, const int xBY, cons
     }
 }
 
-__device__ unsigned g_xtx_cnt[128];   // zero at load; each call leaves it zero.  One user at a time: the main model's decode windows
-#define STRATA_XFE_BODY { if (cnt == nullptr) cnt = g_xtx_cnt; (void) err;  \
-    __shared__ int ok; \
-    const int t = threadIdx.x; \
-    int b = blockIdx.x; \
-    if (b < cap * gu_n) { \
-        const int g = b / gu_n; \
-        if (g >= *n_groups) return; \
-        xtx_gu_body<TG, 256, false, false, false>(b - g * gu_n, g, grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); \
-        __threadfence(); \
-        __syncthreads(); \
-        if (t == 0) atomicAdd(cnt + g, 1u); \
-        return; \
-    } \
-    b -= cap * gu_n; \
-    const int g = b / dn_n; \
-    if (g >= *n_groups) return; \
-    if (t == 0) { \
-        const uint64_t t0 = (uint64_t) wall_clock64(); \
-        uint32_t iter = 0; \
-        int done = 1; \
-        while (__hip_atomic_load(cnt + g, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < (unsigned) gu_n) { \
-            __builtin_amdgcn_s_sleep(1); \
-            if (rdna3_spin_expired(t0, iter, nullptr, 1u)) { done = 0; break; } \
-        } \
-        ok = done; \
-    } \
-    __syncthreads(); \
-    __threadfence(); \
-    if (!ok) __builtin_trap(); \
-    xtx_down_body<TD, 256, false, false, false>(b - g * dn_n, g, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
-    __syncthreads(); \
-    if (t == 0 && atomicAdd(cnt + cap + g, 1u) == (unsigned) (dn_n - 1)) { \
-        atomicExch(cnt + cap + g, 0u); \
-        atomicExch(cnt + g, 0u); \
-    } \
-}
 // W<n>: the compiler is asked for at least n waves a SIMD (fewer registers a wave, more work-groups resident; 1536 registers a SIMD)
-template <int TG, int TD>
-__global__ void __launch_bounds__(256) xtx_fused_w0(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
-        const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq, float* out, unsigned* cnt, unsigned* err, int cap, int gu_n, int dn_n) STRATA_XFE_BODY
 template <int TG>
 __global__ void __launch_bounds__(256) xtx_gu_w0(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
         const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq) {
@@ -498,9 +456,6 @@ __global__ void __launch_bounds__(256) xtx_dn_w0(const unsigned long long* grp_p
     if ((int) blockIdx.y >= *n_groups) return;
     xtx_down_body<TD, 256, false, false, false>(blockIdx.x, blockIdx.y, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
-template <int TG, int TD>
-__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12))) xtx_fused_w12(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
-        const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq, float* out, unsigned* cnt, unsigned* err, int cap, int gu_n, int dn_n) STRATA_XFE_BODY
 template <int TG>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12))) xtx_gu_w12(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
         const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq) {
@@ -513,11 +468,10 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12))) 
     if ((int) blockIdx.y >= *n_groups) return;
     xtx_down_body<TD, 256, false, false, false>(blockIdx.x, blockIdx.y, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
-#undef STRATA_XFE_BODY
 // STRATA_XTX_FUSE & 32768: the shared expert's SwiGLU, its q8_1 quantization and its Q8_0 down rows (native_swiglu_quantize_q8_1 and
 // rdna_q80_seg_kernel's arithmetic) as 32 more work-groups of a routed expert launch.  Its gate / up values come from the router's launch, so
 // nothing is waited for.  Each group quantizes the window's h (16 blocks a token) into its own LDS, then computes 64 rows, one wave a row.
-struct XtxShared { const float *gate, *up; const uint8_t* down; float* out; int n_tok, front; };
+struct XtxShared { const float *gate, *up; const uint8_t* down; float* out; int n_tok; };
 __device__ __forceinline__ float xtx_wsum32(float v) {
 #define XTX_DPP(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
     v += XTX_DPP(v, 0x161);
@@ -584,24 +538,6 @@ __device__ __forceinline__ void xtx_shared_body(const int sb, const XtxShared& S
         default: rows(std::integral_constant<int, 8>{}); break;
     }
 }
-// grid (16, cap + 2) for gate/up, (32, cap + 1) for down: the block rows past (front: before) the groups' are the shared expert's
-#define STRATA_XSH_ROW(NX, NR) \
-    int g = (int) blockIdx.y; \
-    const int sr = S.front ? g : g - ((int) gridDim.y - (NR)); \
-    if (sr >= 0 && sr < (NR)) { xtx_shared_body(sr * (NX) + (int) blockIdx.x, S); return; } \
-    if (S.front) g -= (NR); \
-    if (g >= *n_groups) return;
-#define STRATA_XSH(SUF, ATTR) \
-template <int TG> __global__ void __launch_bounds__(256) ATTR xtx_gu_sh_##SUF(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, \
-        const int32_t* ent_tok, const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq, XtxShared S) { \
-    STRATA_XSH_ROW(16, 2) \
-    xtx_gu_body<TG, 256, false, false, false>(blockIdx.x, g, grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); \
-} \
-template <int TD> __global__ void __launch_bounds__(256) ATTR xtx_dn_sh_##SUF(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, \
-        const int32_t* ent_dst, const block_q8_1* hq, NativeExpertLayout L, float* out, XtxShared S) { \
-    STRATA_XSH_ROW(32, 1) \
-    xtx_down_body<TD, 256, false, false, false>(blockIdx.x, g, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
-}
 // STRATA_XTX_FUSE & 1048576: the combine (native_moe.cu's combine<true, true>: the weighted parts plus the gated shared row) in the down launch.
 // Block x of every expert writes rows [64 x, 64 x + 64); the LAST of them to finish combines those rows (no block waits).
 __device__ unsigned g_xtx_cmb_cnt[32];   // zero at load; each launch leaves it zero
@@ -636,9 +572,21 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12))) 
         B.out[(size_t) t * 2048 + row] = sum;
     }
 }
-STRATA_XSH(w0, )
-STRATA_XSH(w12, __attribute__((amdgpu_waves_per_eu(12))))
-#undef STRATA_XSH
-#undef STRATA_XSH_ROW
+template <int TG>
+__global__ void __launch_bounds__(256) xtx_gu_sh_w0(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+        const int32_t* ent_tok, const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq, XtxShared S) {   // grid (16, 2 + cap_groups)
+    const int g = (int) blockIdx.y - 2;
+    if (g < 0) { xtx_shared_body((int) blockIdx.y * 16 + (int) blockIdx.x, S); return; }
+    if (g >= *n_groups) return;
+    xtx_gu_body<TG, 256, false, false, false>(blockIdx.x, g, grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq);
+}
+template <int TG>
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12))) xtx_gu_sh_w12(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+        const int32_t* ent_tok, const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq, XtxShared S) {   // grid (16, 2 + cap_groups)
+    const int g = (int) blockIdx.y - 2;
+    if (g < 0) { xtx_shared_body((int) blockIdx.y * 16 + (int) blockIdx.x, S); return; }
+    if (g >= *n_groups) return;
+    xtx_gu_body<TG, 256, false, false, false>(blockIdx.x, g, grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq);
+}
 }  // namespace
 #endif

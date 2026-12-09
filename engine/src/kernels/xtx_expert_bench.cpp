@@ -1,4 +1,4 @@
-// xtx_expert_bench (local): the routed experts of one Qwen4-35B-A3B decode layer (native_expert_grouped), timed alone.
+// xtx_expert_bench: the routed experts of one Qwen4-35B-A3B decode layer (native_expert_grouped), timed alone.
 // 31 distinct experts, one entry each (a 4-token window), a new random set of a 700-expert pool per call, so nothing sits in the caches.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -55,23 +55,7 @@ int main() {
             ck(cudaMalloc(&scr, (size_t) native_expert_scratch_bytes(cap, FF)), "s");
             std::vector<float> hx(T * N); std::normal_distribution<float> nd; for (auto& v : hx) v = nd(rng);
             ck(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "x"); native_quantize_q8_1(x, xq, N, T, s);
-            unsigned *cnt, *er; ck(cudaMalloc(&cnt, 2 * cap * 4), "c"); ck(cudaMemset(cnt, 0, 2 * cap * 4), "c"); ck(cudaMalloc(&er, 4), "c"); ck(cudaMemset(er, 0, 4), "c");
-            {   // parity with the engine's kernels (float rounding may move an activation by one q8 step)
-                std::vector<float> a((size_t) vs[G] * N), b(a.size());
-                native_expert_grouped(L, gp[0], gs, ng, ed, et, cap, cap, xq, scr, out, s); ck(cudaStreamSynchronize(s), "n");
-                ck(cudaMemcpy(a.data(), out, a.size() * 4, cudaMemcpyDeviceToHost), "a");
-                for (int mode : {0, 1, 11, 21}) {
-                    ck(cudaMemset(out, 0, (size_t) cap * N * 4), "z");
-                    if (!xtx_expert_fused(L, gp[0], gs, ng, ed, et, cap, cap, xq, scr, out, cnt, er, s, mode)) { std::printf("xtx declined\n"); return 3; }
-                    ck(cudaStreamSynchronize(s), "x"); ck(cudaMemcpy(b.data(), out, b.size() * 4, cudaMemcpyDeviceToHost), "b");
-                    double se = 0, sa = 0, mx = 0; for (size_t i = 0; i < a.size(); ++i) { se += (double) (a[i] - b[i]) * (a[i] - b[i]); sa += (double) a[i] * a[i]; mx = std::max(mx, (double) std::fabs(a[i] - b[i])); }
-                    unsigned ev = 0; cudaMemcpy(&ev, er, 4, cudaMemcpyDeviceToHost);
-                    std::printf("   parity mode %d: rms error %.2e of rms %.3g%s%s\n", mode, std::sqrt(se / a.size()) / std::max(1e-30, std::sqrt(sa / a.size())), std::sqrt(sa / a.size()), std::sqrt(se) <= 2e-3 * std::sqrt(sa) && sa > 0 ? "  ok" : "  FAIL", ev ? " WAIT EXPIRED" : "");
-                }
-            }
             auto tm = [&](auto&& f) { float bx = 1e30f; for (int p = 0; p < 5; ++p) { ck(cudaEventRecord(e0, s), "r"); for (int i = 0; i < 200; ++i) f(i); ck(cudaEventRecord(e1, s), "r"); ck(cudaEventSynchronize(e1), "s"); float ms; ck(cudaEventElapsedTime(&ms, e0, e1), "t"); bx = std::min(bx, ms); } return bx * 5.0; };
-            auto fz = [&](int m) { return tm([&](int i) { xtx_expert_fused(L, gp[i % SETS], gs, ng, ed, et, cap, cap, xq, scr, out, cnt, er, s, m); }); };
-            (void) fz;
             {   // the shared expert: two launches of its own (the engine's) against riding in the experts' launches
                 std::vector<float> hg(T * FF), hu(T * FF); for (auto& v : hg) v = 2 * nd(rng); for (auto& v : hu) v = nd(rng);
                 std::vector<uint8_t> w((size_t) N * 16 * 34); for (auto& v : w) v = (uint8_t) rng();
@@ -82,18 +66,18 @@ int main() {
                 cudaMemcpy(g, hg.data(), T * FF * 4, cudaMemcpyHostToDevice); cudaMemcpy(u, hu.data(), T * FF * 4, cudaMemcpyHostToDevice); cudaMemcpy(sw, w.data(), w.size(), cudaMemcpyHostToDevice);
                 auto own = [&] { native_swiglu_quantize_q8_1(g, u, hq, FF, T, s); native_q8_0_mmvq(sw, hq, so, FF, N, T, s); };
                 auto ex = [&](int i) { native_expert_grouped(L, gp[i % SETS], gs, ng, ed, et, cap, cap, xq, scr, out, s); };
-                auto fold = [&](int i, int wh) { if (!xtx_expert_shared(L, gp[i % SETS], gs, ng, ed, et, cap, cap, xq, scr, out, g, u, sw, so, T, s, wh)) { std::printf("declined\n"); std::exit(3); } };
+                auto fold = [&](int i) { if (!xtx_expert_shared(L, gp[i % SETS], gs, ng, ed, et, cap, cap, xq, scr, out, g, u, sw, so, T, s)) { std::printf("declined\n"); std::exit(3); } };
                 std::vector<float> a(T * N), b(T * N), ra((size_t) vs[G] * N), rb(ra.size());
                 own(); ex(0); cudaStreamSynchronize(s); cudaMemcpy(a.data(), so, a.size() * 4, cudaMemcpyDeviceToHost); cudaMemcpy(ra.data(), out, ra.size() * 4, cudaMemcpyDeviceToHost);
                 double sa = 0; for (float v : a) sa += v * v;
-                for (int wh = 0; wh < 3; ++wh) {
-                    cudaMemset(so, 0, T * N * 4); cudaMemset(out, 0, ra.size() * 4); fold(0, wh); cudaStreamSynchronize(s);
+                {
+                    cudaMemset(so, 0, T * N * 4); cudaMemset(out, 0, ra.size() * 4); fold(0); cudaStreamSynchronize(s);
                     cudaMemcpy(b.data(), so, b.size() * 4, cudaMemcpyDeviceToHost); cudaMemcpy(rb.data(), out, rb.size() * 4, cudaMemcpyDeviceToHost);
                     size_t d1 = 0, d2 = 0; for (size_t i = 0; i < a.size(); ++i) d1 += a[i] != b[i]; for (size_t i = 0; i < ra.size(); ++i) d2 += ra[i] != rb[i];
-                    std::printf("   fold %d: shared %zu of %zu differ (rms %.3g), routed %zu differ%s\n", wh, d1, a.size(), std::sqrt(sa / a.size()), d2, d1 + d2 || sa == 0 ? "  CHECK" : "  ok");
+                    std::printf("   fold: shared %zu of %zu differ (rms %.3g), routed %zu differ%s\n", d1, a.size(), std::sqrt(sa / a.size()), d2, d1 + d2 || sa == 0 ? "  CHECK" : "  ok");
                 }
-                for (int r = 0; r < 2; ++r) std::printf("   gu %d dn %d T%d  experts %6.2f  + shared own launches %6.2f  | fold after gu %6.2f  before gu %6.2f  after dn %6.2f us\n", gu, dn, T, tm(ex), tm([&](int i) { own(); ex(i); }),
-                            tm([&](int i) { fold(i, 0); }), tm([&](int i) { fold(i, 1); }), tm([&](int i) { fold(i, 2); }));
+                for (int r = 0; r < 2; ++r) std::printf("   gu %d dn %d T%d  experts %6.2f  + shared own launches %6.2f  | folded %6.2f us\n", gu, dn, T, tm(ex), tm([&](int i) { own(); ex(i); }),
+                            tm([&](int i) { fold(i); }));
                 cudaFree(g); cudaFree(u); cudaFree(so); cudaFree(sw); cudaFree(hq);
             }
             float best = 1e30f;

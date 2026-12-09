@@ -1152,7 +1152,7 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
 #ifdef STRATA_USE_HIP
-// local: STRATA_WMMA_MAX_T=N: STRATA_WMMA_GEMM's kernels only for calls of at most N tokens (unset: every call)
+// STRATA_WMMA_MAX_T=N: STRATA_WMMA_GEMM's kernels only for calls of at most N tokens (unset: every call)
 static int64_t wmma_max_t() {
     static const int64_t v = [] { const char* e = std::getenv("STRATA_WMMA_MAX_T"); return e && e[0] ? (int64_t) std::atoll(e) : INT64_MAX; }();
     return v;

@@ -71,7 +71,7 @@ if(_strata_geo_header)
   configure_file("${_strata_geo_out}/strata/core/geometry_selected.hpp.tmp" "${_strata_geo_out}/strata/core/geometry_selected.hpp" COPYONLY)
   include_directories(BEFORE "${_strata_geo_out}")
   # --kv fp8 (include/strata/kernels/kv_fp8.hpp) is compiled into the non-default geometries only: the Flash-Next kernels stay the text they were
-  option(STRATA_KV_FP8 "compile --kv fp8 (spills the int8 attention kernel on gfx1100, #8089)" OFF)
+  option(STRATA_KV_FP8 "compile --kv fp8 (spills the int8 attention kernel on gfx1100, #8089)" ON)
   if(STRATA_KV_FP8)
     add_compile_definitions(STRATA_KV_FP8=1)
   endif()

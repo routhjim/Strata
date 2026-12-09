@@ -404,7 +404,7 @@ __global__ void __launch_bounds__(256) rdna_q80_dpp_kernel(const Q80* __restrict
     }
 }
 
-// STRATA_XTX_FUSE (local): up to three Q8_0 matrices on one q8_1 input in ONE launch (rows of segment 0, then 1, then 2).
+// STRATA_XTX_FUSE: up to three Q8_0 matrices on one q8_1 input in ONE launch (rows of segment 0, then 1, then 2).
 // One wave32 per row, no LDS, no barrier. A row's arithmetic (lane partition, block order, DPP reduction) does not depend
 // on NC or on which segment it is in, so a verify window's row equals the one-token row bit for bit.
 // Independent projections that would each be too short to fill the card share one dispatch.
@@ -455,7 +455,7 @@ __global__ void __launch_bounds__(256) rdna_q80_seg_kernel(const Q80* __restrict
     }
 }
 
-// STRATA_XTX_FUSE & 256 (local): the MoE router (NE BF16 rows on the f32 activations), the shared expert's gate row (one more BF16 row)
+// STRATA_XTX_FUSE & 256: the MoE router (NE BF16 rows on the f32 activations), the shared expert's gate row (one more BF16 row)
 // and its gate / up projections (Q8_0 rows on the q8_1 image of the same activations) in one launch: one wave per row, a row's
 // arithmetic independent of NC.
 template <int NC>
@@ -521,7 +521,7 @@ __global__ void __launch_bounds__(256) rdna_route_shared_kernel(const float* __r
     }
 }
 
-// STRATA_XTX_FUSE & 1024 / 2048 (local): up to two small BF16 matrices on the f32 activations and up to three Q8_0 matrices on their q8_1
+// STRATA_XTX_FUSE & 1024 / 2048: up to two small BF16 matrices on the f32 activations and up to three Q8_0 matrices on their q8_1
 // image in one launch (the BF16 rows first: their chain is the longest).  epi 1: the GDN gates (gdn_ab_multi): segment 0 ->
 // softplus(a + dt) * ssm_a, segment 1 -> sigmoid(a).  A row's arithmetic does not depend on NC.
 struct SegMix {

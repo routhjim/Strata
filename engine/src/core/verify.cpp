@@ -153,7 +153,7 @@ constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
-// local, HIP: STRATA_XTX_FUSE=<bits> - fewer launches per layer when most (not all) experts are in VRAM (device hits, --pcie-frac 0).
+// HIP: STRATA_XTX_FUSE=<bits> - fewer launches per layer when most (not all) experts are in VRAM (device hits, --pcie-frac 0).
 //   1 the shared expert's gate row in the router launch, its sigmoid in the combine (STRATA_LFUSE without all experts resident)
 //   2 the shared expert reads the experts' q8_1 image of the same rows instead of quantizing them again
 //   4 the VRAM experts write their rows of the parts directly (no hit buffer, no zeroing, no add)
@@ -2403,12 +2403,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!side_proj && !z_done) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
 #endif
                 stamp(l, 2, grp);
-#if defined(STRATA_USE_HIP)   // the conv, the recurrence and the output norm in one launch (below, where the recurrence runs)
-                const bool xgdn = (xtx_fuse() & (65536 | 524288)) != 0 && n > 1 && n <= 8 && tb == 0 && !batch_rec_ && !tree_rec_ && !fuse_ab && !self_commit &&
-                                  g_qfuse() && C == (int64_t) g.ssm_state_size * (2 * HK + HV);
-#else
-                const bool xgdn = false;
-#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
                 if (batch_rec_ && g_batch_gdn_groups && te - tb <= (nv8211_batch_wide() ? (int) strata::kernels::kVerifyMaxT : 8)) {
                     strata::kernels::GdnConvGroups cg;
@@ -2448,7 +2442,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                       (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                       (int) HV, cs);
-                else if (!xgdn || (xtx_fuse() & 65536) == 0)
+                else
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
                                   self_commit);
                 stamp(l, 3, grp);
@@ -2594,14 +2588,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 {
                     ss.flush_gdn_deferred_layer(gi, cs);
-                    if (xgdn) {
-                        if (!strata::kernels::xtx_gdn_multi(conv, qkv, (const float*) wc->data, hb, (int) C, state, gate, beta, z_,
-                                                            (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, n, (void*) xq_, cs,
-                                                            (xtx_fuse() & 65536) != 0)) {
-                            err = "verify: the one-launch GDN declined (STRATA_XTX_FUSE & 65536)";
-                            return false;
-                        }
-                    } else
                     gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                         (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
                 }
@@ -3868,12 +3854,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (sh_fold_[grp] != nullptr) {
                 const auto& f = lay.fmt[(size_t) l];
                 const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
-                static const int where = [] { const char* e = std::getenv("STRATA_XTX_SH_WHERE"); return e != nullptr ? std::atoi(e) : 1; }();
                 strata::kernels::XtxCombine xc{parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, n};
-                xcmb = (xtx_fuse() & 1048576) != 0 && where != 2 && K == 8 && N == 2048 && sg_gated_[grp] && native_moe_combine_enabled();
+                xcmb = (xtx_fuse() & 1048576) != 0 && K == 8 && N == 2048 && sg_gated_[grp] && native_moe_combine_enabled();
                 if (!xtx_expert_shared(L, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap, nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_,
                                        parts_out, sh_gate_ + (size_t) tb * g.n_ff, sh_up_ + (size_t) tb * g.n_ff, sh_fold_[grp],
-                                       shared_ + tb * N, n, cs, where, xcmb ? &xc : nullptr)) {
+                                       shared_ + tb * N, n, cs, xcmb ? &xc : nullptr)) {
                     err = "verify: the experts' launch declined the shared expert it was given (STRATA_XTX_FUSE & 32768)";
                     return false;
                 }
