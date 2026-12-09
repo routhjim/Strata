@@ -3,6 +3,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include <cuda_runtime.h>
+#include <cmath>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -21,7 +22,17 @@ int main() {
         const NativeExpertLayout L = native_expert_layout(gu, dn, N, FF);
         const size_t blob = (L.bytes + 255) / 256 * 256;
         uint8_t* W; ck(cudaMalloc(&W, blob * POOL), "pool");
-        std::vector<uint32_t> h(blob / 4 * 8); for (auto& v : h) v = rng() & 0x3f3f3f3f;
+        std::vector<uint8_t> h(blob * 8);
+        for (auto& v : h) v = (uint8_t) rng();
+        auto half = [&](size_t at, uint16_t v) { h[at] = v & 255; h[at + 1] = v >> 8; };
+        auto fix = [&](size_t at, size_t bytes, int ty) {   // small, sane block scales so the products stay in range
+            const size_t B = ty == 12 ? 144 : ty == 13 ? 176 : 210;
+            for (size_t o = 0; o + B <= bytes; o += B) {
+                if (ty == 14) { half(at + o + 208, 0x0600 + (rng() & 0xff)); for (int k = 0; k < 16; ++k) h[at + o + 192 + k] &= 0x3f; }
+                else { half(at + o, 0x0600 + (rng() & 0xff)); half(at + o + 2, 0x0980 + (rng() & 0xff)); }
+            }
+        };
+        for (int i = 0; i < 8; ++i) { fix(blob * i, L.down_off, gu); fix(blob * i + L.down_off, (size_t) N * L.d_row, dn); }
         for (int i = 0; i < POOL; i += 8) ck(cudaMemcpy(W + blob * i, h.data(), blob * std::min(8, POOL - i), cudaMemcpyHostToDevice), "up");
         for (int T : {1, 4, 5}) {
             const int G = T == 1 ? 8 : T == 4 ? 31 : 38, cap = T * 8;
@@ -43,6 +54,34 @@ int main() {
             ck(cudaMalloc(&scr, (size_t) native_expert_scratch_bytes(cap, FF)), "s");
             std::vector<float> hx(T * N); std::normal_distribution<float> nd; for (auto& v : hx) v = nd(rng);
             ck(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "x"); native_quantize_q8_1(x, xq, N, T, s);
+            unsigned *cnt, *er; ck(cudaMalloc(&cnt, 2 * cap * 4), "c"); ck(cudaMemset(cnt, 0, 2 * cap * 4), "c"); ck(cudaMalloc(&er, 4), "c"); ck(cudaMemset(er, 0, 4), "c");
+            {   // parity with the engine's kernels (float rounding may move an activation by one q8 step)
+                std::vector<float> a((size_t) vs[G] * N), b(a.size());
+                native_expert_grouped(L, gp[0], gs, ng, ed, et, cap, cap, xq, scr, out, s); ck(cudaStreamSynchronize(s), "n");
+                ck(cudaMemcpy(a.data(), out, a.size() * 4, cudaMemcpyDeviceToHost), "a");
+                for (int mode : {0, 1, 11, 21}) {
+                    ck(cudaMemset(out, 0, (size_t) cap * N * 4), "z");
+                    if (!xtx_expert_fused(L, gp[0], gs, ng, ed, et, cap, cap, xq, scr, out, cnt, er, s, mode)) { std::printf("xtx declined\n"); return 3; }
+                    ck(cudaStreamSynchronize(s), "x"); ck(cudaMemcpy(b.data(), out, b.size() * 4, cudaMemcpyDeviceToHost), "b");
+                    double se = 0, sa = 0, mx = 0; for (size_t i = 0; i < a.size(); ++i) { se += (double) (a[i] - b[i]) * (a[i] - b[i]); sa += (double) a[i] * a[i]; mx = std::max(mx, (double) std::fabs(a[i] - b[i])); }
+                    unsigned ev = 0; cudaMemcpy(&ev, er, 4, cudaMemcpyDeviceToHost);
+                    std::printf("   parity mode %d: rms error %.2e of rms %.3g%s%s\n", mode, std::sqrt(se / a.size()) / std::max(1e-30, std::sqrt(sa / a.size())), std::sqrt(sa / a.size()), std::sqrt(se) <= 2e-3 * std::sqrt(sa) && sa > 0 ? "  ok" : "  FAIL", ev ? " WAIT EXPIRED" : "");
+                }
+            }
+            auto tm = [&](auto&& f) { float bx = 1e30f; for (int p = 0; p < 5; ++p) { ck(cudaEventRecord(e0, s), "r"); for (int i = 0; i < 200; ++i) f(i); ck(cudaEventRecord(e1, s), "r"); ck(cudaEventSynchronize(e1), "s"); float ms; ck(cudaEventElapsedTime(&ms, e0, e1), "t"); bx = std::min(bx, ms); } return bx * 5.0; };
+            auto fz = [&](int m) { return tm([&](int i) { xtx_expert_fused(L, gp[i % SETS], gs, ng, ed, et, cap, cap, xq, scr, out, cnt, er, s, m); }); };
+            std::printf("   one launch  W0 %6.1f  W12 %6.1f us\n", fz(0), fz(1));
+            std::printf("   gate/up     W0 %6.1f  W12 %6.1f us\n", fz(100), fz(101));
+            std::printf("   down        W0 %6.1f  W12 %6.1f us\n", fz(200), fz(201));
+            for (int a = 0; a < 2; ++a) std::printf("   two launches gu W%d: dn W0 %6.1f  W12 %6.1f us\n", a ? 8 + 4 * a : 0, fz(10 * (a + 1)), fz(10 * (a + 1) + 1));
+            if (T == 5) for (int q = 20; q <= 38; q += 2) {   // the stairs: time against experts (the list's first q groups)
+                int32_t* nq; up(nq, {q});
+                const double o = tm([&](int i) { xtx_expert_fused(L, gp[i % SETS], gs, nq, ed, et, cap, cap, xq, scr, out, cnt, er, s, 0); });
+                const double t2 = tm([&](int i) { native_expert_grouped(L, gp[i % SETS], gs, nq, ed, et, cap, cap, xq, scr, out, s); });
+                const double gu1 = tm([&](int i) { xtx_expert_fused(L, gp[i % SETS], gs, nq, ed, et, cap, cap, xq, scr, out, cnt, er, s, 100); });
+                const double dn1 = tm([&](int i) { xtx_expert_fused(L, gp[i % SETS], gs, nq, ed, et, cap, cap, xq, scr, out, cnt, er, s, 200); });
+                std::printf("   experts %d: engine %6.1f  one launch %6.1f  (gate/up %5.1f, down %5.1f)\n", q, t2, o, gu1, dn1); cudaFree(nq);
+            }
             float best = 1e30f;
             for (int p = 0; p < 5; ++p) {
                 ck(cudaEventRecord(e0, s), "r");
