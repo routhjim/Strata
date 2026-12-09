@@ -514,5 +514,97 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12))) 
     xtx_down_body<TD, 256, false, false, false>(blockIdx.x, blockIdx.y, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 #undef STRATA_XFE_BODY
+// STRATA_XTX_FUSE & 32768: the shared expert's SwiGLU, its q8_1 quantization and its Q8_0 down rows (native_swiglu_quantize_q8_1 and
+// rdna_q80_seg_kernel's arithmetic) as 32 more work-groups of a routed expert launch.  Its gate / up values come from the router's launch, so
+// nothing is waited for.  Each group quantizes the window's h (16 blocks a token) into its own LDS, then computes 64 rows, one wave a row.
+struct XtxShared { const float *gate, *up; const uint8_t* down; float* out; int n_tok, front; };
+__device__ __forceinline__ float xtx_wsum32(float v) {
+#define XTX_DPP(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+    v += XTX_DPP(v, 0x161);
+    v += XTX_DPP(v, 0x162);
+    v += XTX_DPP(v, 0x164);
+    v += XTX_DPP(v, 0x168);
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+#undef XTX_DPP
+    return v;
+}
+__device__ __forceinline__ void xtx_shared_body(const int sb, const XtxShared& S) {
+    typedef uint32_t u32_a2 __attribute__((aligned(2), may_alias));
+    extern __shared__ int sx_raw[];
+    block_q8_1* hx = (block_q8_1*) sx_raw;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int b = warp; b < S.n_tok * 16; b += 8) {
+        const float gi = S.gate[b * 32 + lane];
+        const float xi = (gi / (1.0f + __expf(-gi))) * S.up[b * 32 + lane];
+        float amax = fabsf(xi), sum = xi;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float d = q8_1_finite(amax / 127.0f);
+        hx[b].qs[lane] = q8_1_quant(xi, d, amax);
+        if (lane == 0) hx[b].ds = q8_1_ds(d, sum);   // (the down rows read only d)
+    }
+    __syncthreads();
+    auto rows = [&](auto ntc) {
+        constexpr int NC = decltype(ntc)::value;
+        for (int p = 0; p < 8; ++p) {
+            const int row = sb * 64 + p * 8 + warp;
+            const uint8_t* w = S.down + (size_t) row * 16 * 34 + (lane >> 2) * 34;
+            float acc[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+#pragma unroll
+            for (int st = 0; st < 2; ++st) {
+                const uint8_t* wb = w + st * 8 * 34;
+                const float wd = __half2float(*(const __half*) wb);
+                const int q0 = (int) *(const u32_a2*) (wb + 2 + (lane & 3) * 8), q1 = (int) *(const u32_a2*) (wb + 6 + (lane & 3) * 8);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const block_q8_1* xb = hx + c * 16 + st * 8 + (lane >> 2);
+                    const int* qp = (const int*) (xb->qs + (lane & 3) * 8);
+                    int s = __builtin_amdgcn_sudot4(true, q0, true, qp[0], 0, false);
+                    s = __builtin_amdgcn_sudot4(true, q1, true, qp[1], s, false);
+                    acc[c] = fmaf(wd * __low2float(xb->ds), (float) s, acc[c]);
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const float v = xtx_wsum32(acc[c]);
+                if (lane == 0) S.out[(size_t) c * 2048 + row] = v;
+            }
+        }
+    };
+    switch (S.n_tok) {
+        case 1: rows(std::integral_constant<int, 1>{}); break;
+        case 2: rows(std::integral_constant<int, 2>{}); break;
+        case 3: rows(std::integral_constant<int, 3>{}); break;
+        case 4: rows(std::integral_constant<int, 4>{}); break;
+        case 5: rows(std::integral_constant<int, 5>{}); break;
+        case 6: rows(std::integral_constant<int, 6>{}); break;
+        case 7: rows(std::integral_constant<int, 7>{}); break;
+        default: rows(std::integral_constant<int, 8>{}); break;
+    }
+}
+// grid (16, cap + 2) for gate/up, (32, cap + 1) for down: the block rows past (front: before) the groups' are the shared expert's
+#define STRATA_XSH_ROW(NX, NR) \
+    int g = (int) blockIdx.y; \
+    const int sr = S.front ? g : g - ((int) gridDim.y - (NR)); \
+    if (sr >= 0 && sr < (NR)) { xtx_shared_body(sr * (NX) + (int) blockIdx.x, S); return; } \
+    if (S.front) g -= (NR); \
+    if (g >= *n_groups) return;
+#define STRATA_XSH(SUF, ATTR) \
+template <int TG> __global__ void __launch_bounds__(256) ATTR xtx_gu_sh_##SUF(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, \
+        const int32_t* ent_tok, const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq, XtxShared S) { \
+    STRATA_XSH_ROW(16, 2) \
+    xtx_gu_body<TG, 256, false, false, false>(blockIdx.x, g, grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); \
+} \
+template <int TD> __global__ void __launch_bounds__(256) ATTR xtx_dn_sh_##SUF(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, \
+        const int32_t* ent_dst, const block_q8_1* hq, NativeExpertLayout L, float* out, XtxShared S) { \
+    STRATA_XSH_ROW(32, 1) \
+    xtx_down_body<TD, 256, false, false, false>(blockIdx.x, g, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
+}
+STRATA_XSH(w0, )
+STRATA_XSH(w12, __attribute__((amdgpu_waves_per_eu(12))))
+#undef STRATA_XSH
+#undef STRATA_XSH_ROW
 }  // namespace
 #endif

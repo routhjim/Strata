@@ -1795,6 +1795,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     };
     Sh9State sh9_[2];
 #endif
+#if defined(STRATA_USE_HIP)
+    const void* sh_fold_[2] = {nullptr, nullptr};   // STRATA_XTX_FUSE & 32768: the shared down weights the experts' launch computes with
+#endif
     if (!batch_rec_ && !tree_rec_) groups_[T] = G;
     // Programmatic dependent launch (pdl.hpp; sm_90+, opt-in: STRATA_DF_PDL=1): the window's quantizations and dense
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
@@ -3655,6 +3658,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 sg_gated_[grp] = true;
             } else
 #endif
+#if defined(STRATA_USE_HIP)
+            sh_fold_[grp] = nullptr;
+            if ((xtx_fuse() & 32768) != 0 && sh_gu_done && sg_ready && ar_on() && lfuse_on(n) && !batch_rec_ && n <= 8 && N == 2048 &&
+                g.n_ff == 512 && wsd->native_type == 8 && shared_expert_native_bf16_enabled() &&
+                ((wsd->ne0 == 2048 && wsd->ne1 == 512) || (wsd->ne0 == 512 && wsd->ne1 == 2048)) &&
+#ifdef STRATA_WITH_LOOP
+                !loop_on &&
+#endif
+#if STRATA_EXPERT_NIBBLE_BUILT
+                !strata::core::nibble::layer(l).on &&
+#endif
+                !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu && !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_d &&
+                xtx_expert_shared_supported(strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type,
+                                            strata::kernels::cpu::expert_layout().fmt[(size_t) l].d_type, N, g.n_ff)) {
+                sh_fold_[grp] = wsd->native_data;
+                sg_gated_[grp] = true;
+            } else
+#endif
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
@@ -3782,6 +3803,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
                     return false;
                 }
+            } else
+#endif
+#if defined(STRATA_USE_HIP)
+            if (sh_fold_[grp] != nullptr) {
+                const auto& f = lay.fmt[(size_t) l];
+                const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                static const int where = [] { const char* e = std::getenv("STRATA_XTX_SH_WHERE"); return e != nullptr ? std::atoi(e) : 1; }();
+                if (!xtx_expert_shared(L, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap, nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_,
+                                       parts_out, sh_gate_ + (size_t) tb * g.n_ff, sh_up_ + (size_t) tb * g.n_ff, sh_fold_[grp],
+                                       shared_ + tb * N, n, cs, where)) {
+                    err = "verify: the experts' launch declined the shared expert it was given (STRATA_XTX_FUSE & 32768)";
+                    return false;
+                }
+                sh_fold_[grp] = nullptr;
             } else
 #endif
             grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
