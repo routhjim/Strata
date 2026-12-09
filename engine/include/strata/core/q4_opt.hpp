@@ -33,6 +33,9 @@ inline bool q4_opt_enabled() {
     }();
     if (env_off) return false;
     if (strata::core::rdna23_active()) return true;
+    // local test switch: the Qwen4 decode paths on any AMD card, without the rest of STRATA_RDNA23
+    static const bool forced = [] { const char* v = std::getenv("STRATA_Q4_OPT_FORCE"); return v != nullptr && v[0] == '1'; }();
+    if (forced) return true;
 #if defined(STRATA_HALO_Q4_BUILD)
     return strata::core::halo_q4_active();   // the Strix Halo (STRATA_HALO_Q4=1 on a gfx1151, 40 CUs, integrated); a build without STRATA_HALO_Q4_BUILD never asks
 #else

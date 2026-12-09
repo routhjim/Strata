@@ -3770,6 +3770,13 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     }
 #endif
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    static const bool xtx_seg = [] { const char* e = std::getenv("STRATA_XTX_FUSE"); return e != nullptr && (std::strtol(e, nullptr, 0) & 32) != 0; }();
+    if (xtx_seg && ncols >= 1 && ncols <= 8 && n_out > 0 && rdna_q80_seg_mmvq(&weights, &y, &n_out, 1, x_q8_1, n_in, ncols, stream)) {
+        launch_check();
+        return;
+    }
+#endif
     if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }

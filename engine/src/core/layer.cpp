@@ -796,6 +796,13 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+// local: STRATA_ROPE_HOST=1 keeps the rope cos/sin table (256 MiB at 1M cells) in pinned RAM the card can read. The native rope and
+// indexer kernels compute their angles and never read it; a path that does read it still gets the same values, over PCIe.
+static bool rope_table_on_host() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_ROPE_HOST"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
@@ -809,7 +816,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     n += (uint64_t) s.idx_dim * 4;                                             // dead
     n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
     n += 16;                                                                   // block_pos
-    if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
+    if (with_rope && !rope_table_on_host()) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
     return align_up16(n) + 256;
@@ -913,6 +920,17 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
         st.sin_tab = share_rope->sin_tab;
+    } else if (rope_table_on_host()) {
+        const uint64_t half = (uint64_t) max_cells * (s.n_rot / 2);
+        if (cudaHostAlloc((void**) &st.cos_tab, half * 2 * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            std::fprintf(stderr, "strata: STRATA_ROPE_HOST=1: %.0f MiB of pinned RAM for the rope table could not be allocated\n",
+                         (double) (half * 8) / 1048576.0);
+            st.cos_tab = nullptr;
+            return 0;
+        }
+        st.sin_tab = st.cos_tab + half;
+        std::fprintf(stderr, "strata: STRATA_ROPE_HOST=1: the rope table (%.0f MiB) is in pinned RAM\n", (double) (half * 8) / 1048576.0);
     } else {
         st.cos_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
         st.sin_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
@@ -977,8 +995,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
         strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::rope_scaling(), (int) max_cells,
                                           hc.data(), hs.data());
+        if (rope_table_on_host()) {
+            std::memcpy(st.cos_tab, hc.data(), hc.size() * 4);
+            std::memcpy(st.sin_tab, hs.data(), hs.size() * 4);
+        } else {
         cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
+        }
         st.owns_rope = true;
         if (s.n_rot == 64)   // the native and prompt-path rope kernels read it (mrope.hpp, STRATA_ROPE_TABLE=1)
             strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, strata::kernels::rope_scaling());

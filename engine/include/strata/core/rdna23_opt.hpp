@@ -88,6 +88,13 @@ inline Rdna23Card rdna23_match_props(const Rdna23Props& p) noexcept {
         if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x744cu)) return Rdna23Card::Rx7900Xt;
     }
 
+    // local: the RX 7900 XTX (96 CUs, 24 GB) is the same gfx1100 chip; still off without STRATA_RDNA23=1
+    if (arch_eq(p.gcnArchName, "gfx1100") && (p.multiProcessorCount == 48 || p.multiProcessorCount == 96) &&
+        p.totalGlobalMem > (22ull << 30) && p.totalGlobalMem <= (26ull << 30)) {
+        const bool name_ok = p.name != nullptr && std::strstr(p.name, "7900 XTX") != nullptr;
+        if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x744cu)) return Rdna23Card::Rx7900Xt;
+    }
+
     if (arch_eq(p.gcnArchName, "gfx1031") &&
         (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) &&
         p.totalGlobalMem >= (10ull << 30) && p.totalGlobalMem <= (14ull << 30)) {

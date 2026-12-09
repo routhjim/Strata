@@ -2953,11 +2953,11 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
 #endif   // STRATA_Q4_OPT && !__HIPCC__
 
 template <int NT>
-__global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
-                                                                const int32_t* __restrict__ res, int n_expert,
-                                                                const uint8_t* cache_base,
-                                                                const unsigned long long* slot_off, long long blob,
-                                                                int32_t* __restrict__ pl, long long capx) {
+__device__ __forceinline__ void resident_hits_plan_body(const int32_t* __restrict__ ids, int n, int k,
+                                                        const int32_t* __restrict__ res, int n_expert,
+                                                        const uint8_t* cache_base,
+                                                        const unsigned long long* slot_off, long long blob,
+                                                        int32_t* __restrict__ pl, long long capx) {
     constexpr int NW = NT / 32;
     __shared__ int32_t s_ids[NT];
     __shared__ int32_t s_excl[NT];
@@ -3046,6 +3046,50 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
         counts[2] = 0;
     }
 }
+
+template <int NT>
+__global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
+                                                                const int32_t* __restrict__ res, int n_expert,
+                                                                const uint8_t* cache_base,
+                                                                const unsigned long long* slot_off, long long blob,
+                                                                int32_t* __restrict__ pl, long long capx) {
+    resident_hits_plan_body<NT>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx);
+}
+
+#if defined(__HIPCC__)
+// local (STRATA_XTX_FUSE & 128): resident_hits_plan and doorbell_publish_res in one launch of two work-groups (both only read the
+// routed ids): group 0 plans the VRAM hits, group 1 publishes the ids (and, when an expert is missing, the rows) and rings.
+template <int NT>
+__global__ void __launch_bounds__(NT) plan_and_ring_kernel(const int32_t* __restrict__ ids, int n, int k,
+                                                           const int32_t* __restrict__ res, int n_expert,
+                                                           const uint8_t* cache_base, const unsigned long long* slot_off,
+                                                           long long blob, int32_t* __restrict__ pl, long long capx,
+                                                           const float4* __restrict__ x, int nx4, float4* x_out,
+                                                           int32_t* ids_out, uint32_t* seq) {
+    if (blockIdx.x == 0) {
+        resident_hits_plan_body<NT>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx);
+        return;
+    }
+    const int t = threadIdx.x;
+    int any_miss = 0;
+    if (t < n) {
+        const int32_t id = ids[t];
+        ids_out[t] = id;
+        if (id < 0 || id >= n_expert || res[id] < 0) any_miss = 1;
+    }
+    if (__syncthreads_or(any_miss)) {
+        for (int i = t; i < nx4; i += NT) x_out[i] = x[i];
+        __threadfence_system();
+    } else if (t < n) {
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (t == 0) {
+        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+        __threadfence_system();
+    }
+}
+#endif
 
 template <int NT>
 __global__ void __launch_bounds__(NT) route_tail_renorm_kernel(const int32_t* __restrict__ ids, float* __restrict__ w,
@@ -3609,6 +3653,24 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
             ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
     }
     check("resident_hits_plan");
+}
+bool plan_and_ring(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert, const uint8_t* cache_base,
+                   const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx, const float* x, int64_t nx,
+                   float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream) {
+#if defined(__HIPCC__)
+    if (n_entries < 1 || n_entries > kResidentPlanNarrow || res_layer == nullptr || (nx & 3) != 0 ||
+        (((uintptr_t) x | (uintptr_t) x_out) & 15u) != 0)
+        return false;
+    plan_and_ring_kernel<kResidentPlanNarrow><<<2, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(
+        ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, (const float4*) x, (int) (nx / 4),
+        (float4*) x_out, ids_out, d_seq);
+    check("plan_and_ring");
+    return true;
+#else
+    (void) ids; (void) n_entries; (void) k; (void) res_layer; (void) n_expert; (void) cache_base; (void) slot_off; (void) blob;
+    (void) plan; (void) capx; (void) x; (void) nx; (void) x_out; (void) ids_out; (void) d_seq; (void) stream;
+    return false;
+#endif
 }
 void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
                        int tail_rank, void* stream) {

@@ -19,6 +19,8 @@
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
 #pragma once
 
+#include <utility>
+#include "strata/kernels/fused_gr.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
@@ -345,6 +347,15 @@ private:
     float chain_prob_[8] = {};
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
+    // local (HIP, STRATA_XTX_FUSE & 512): fewer launches per draft step.  hc8_: the three hyper-connection reads' down / up matrices as
+    // int8 codes + one fp32 scale per 32 (the main model's STRATA_HC_REQ8 form); fz_: q8 counters [n_embd/32], then gate, up [n_ff], sg
+    uint8_t* hc8_ = nullptr;
+    std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> hc8_off_;   ///< tensor -> (codes, scales) offsets in hc8_
+    unsigned* fz_cnt_ = nullptr;
+    float* fz_ = nullptr;
+    bool q_in_front_ = false, q_seg_done_ = false;
+    bool make_fuse(const std::vector<uint8_t>& blob, std::string& err);
+    void hc8_bind(const char* base, strata::kernels::FusedGrArgs& a) const;
     cudaStream_t cs_ = nullptr;
     cudaGraphExec_t prefill_exec_[9] = {};
     cudaGraphExec_t prefill_dev_exec_[9] = {};
