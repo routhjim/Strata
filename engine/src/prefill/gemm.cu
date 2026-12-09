@@ -1308,6 +1308,34 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
 }
 
+bool Gemm::bf16w_small16(const uint16_t* X16, const uint16_t* const* W, const int64_t* n, int nw, float* Y, int64_t T,
+                         int64_t K, int64_t ldy) {
+#if defined(__HIPCC__)
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_SMALL16"); return v && v[0] == '1'; }();
+    if (!on || X16 == nullptr || nw <= 0 || T <= 0 || K <= 0) return false;
+    int64_t tot = 0;
+    for (int i = 0; i < nw; ++i) { if (W[i] == nullptr || n[i] <= 0) return false; tot += n[i]; }
+    static __half* buf = nullptr;
+    static int64_t cap = 0;
+    if (tot * K > cap) {
+        if (buf) { (void) hipStreamSynchronize((hipStream_t) stream_); (void) hipFree(buf); }
+        buf = nullptr; cap = 0;
+        if (hipMalloc((void**) &buf, (size_t) (tot * K) * 2) != hipSuccess) { (void) hipGetLastError(); return false; }
+        cap = tot * K;
+    }
+    int64_t r0 = 0;
+    for (int i = 0; i < nw; ++i) {
+        bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(W[i], buf + r0 * K, n[i] * K);
+        r0 += n[i];
+    }
+    f16(X16, (const uint16_t*) buf, Y, T, tot, K, ldy, 0.0f);
+    return true;
+#else
+    (void) X16; (void) W; (void) n; (void) nw; (void) Y; (void) T; (void) K; (void) ldy;
+    return false;
+#endif
+}
+
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                float beta) {
     if (T <= 0 || N <= 0) return;

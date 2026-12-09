@@ -4204,6 +4204,10 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
 }
+static bool pf_hc_expand() {   // see the hyper-connection read
+    static const bool on = [] { const char* e = std::getenv("STRATA_PF_HC_EXPAND"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
@@ -5485,6 +5489,32 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!wd_q8.data || !wu_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
                     wd = &wd_q8; wu = &wu_q8;
                 }
+                // STRATA_PF_HC_EXPAND=1: STRATA_HC_REQ8 keeps only int8 rows, which shuts this read's fast paths (the exact-order
+                // down, STRATA_PF_HCDOWN, STRATA_HC_UPMIX) and re-expands the rows inside every GEMM call; expand the down and up rows
+                // once per half into two scratch matrices instead, and run the BF16 paths on them (decode keeps its int8 rows)
+                core::WeightRef wd_x, wu_x;
+                if (pf_hc_expand() && wd->q8_scale != nullptr && wu->q8_scale != nullptr && wd->data && wu->data) {
+                    static uint16_t* xs[2] = {nullptr, nullptr};
+                    static int64_t xcap[2] = {0, 0};
+                    const core::WeightRef* src[2] = {wd, wu};
+                    core::WeightRef* dst[2] = {&wd_x, &wu_x};
+                    bool ok_x = true;
+                    for (int i = 0; i < 2 && ok_x; ++i) {
+                        const int64_t n = (int64_t) src[i]->elements;
+                        if (xcap[i] < n) {
+                            if (xs[i]) { cudaStreamSynchronize(m.cs); cudaFree(xs[i]); }
+                            xs[i] = nullptr; xcap[i] = 0;
+                            if (cudaMalloc((void**) &xs[i], (size_t) n * 2) != cudaSuccess) { xs[i] = nullptr; ok_x = false; break; }
+                            xcap[i] = n;
+                        }
+                        strata::kernels::hc_q8_to_bf16(src[i]->data, src[i]->q8_scale, xs[i], (long long) n, m.cs);
+                        *dst[i] = *src[i];
+                        dst[i]->data = xs[i];
+                        dst[i]->q8_scale = nullptr;
+                    }
+                    if (ok_x) { wd = &wd_x; wu = &wu_x; }
+                    else (void) cudaGetLastError();
+                }
                 pt.mark(kPfHc, cs);
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
                 const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
@@ -5647,11 +5677,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (loop_on && (!kva_state_only || kva_gdn_norm))
                         strata::kernels::loop_lora_add(m.mixed, (int) N, m.z, (int) ZV, pass, l, strata::kernels::LoopTarget::kGdnZ, (int) T, m.cs);
 #endif
-                    if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                    // STRATA_PF_SMALL16: alpha and beta (adjacent in m.ab) as one FP16 WMMA GEMM on the FP16 image
+                    bool ab16 = false;
+                    if (!m.mixed_bf_lo && m.mixed_h && !wa->q8_scale && !wb->q8_scale && wa->data && wb->data && wa->kind == core::WeightKind::Bf16InF32 && wb->kind == core::WeightKind::Bf16InF32 && wa->ne0 == N && wb->ne0 == N && wa->ne1 == HV && wb->ne1 == HV) {
+                        const uint16_t* w2[2] = {(const uint16_t*) wa->data, (const uint16_t*) wb->data};
+                        const int64_t n2[2] = {HV, HV};
+                        ab16 = m.gemm.bf16w_small16(m.mixed_h, w2, n2, 2, m.ab, T, N, 2 * HV);
+                    }
+                    if (!ab16 && !bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab, (int) (2 * HV), pass, l, strata::kernels::LoopTarget::kGdnA, (int) T, m.cs);
 #endif
-                    if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                    if (!ab16 && !bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab + HV, (int) (2 * HV), pass, l, strata::kernels::LoopTarget::kGdnB, (int) T, m.cs);
 #endif
@@ -5727,8 +5764,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (loop_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
 #endif
                     pt.mark(kPfQsaIdxG, cs);   // STRATA_PREFILL_TIMING: "qsa proj" is the k, v and q projections
-                    if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                    if (!kva_state_only && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!(!m.mixed_bf_lo && m.mixed_h && !wik->q8_scale && wik->data && wik->kind == core::WeightKind::Bf16InF32 && wik->ne0 == N && [&] { const uint16_t* w1[1] = {(const uint16_t*) wik->data}; const int64_t n1[1] = {wik->ne1}; return m.gemm.bf16w_small16(m.mixed_h, w1, n1, 1, m.idx_raw, T, N, 0); }()) && !bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!kva_state_only && !(!m.mixed_bf_lo && m.mixed_h && !wiq->q8_scale && wiq->data && wiq->kind == core::WeightKind::Bf16InF32 && wiq->ne0 == N && [&] { const uint16_t* w1[1] = {(const uint16_t*) wiq->data}; const int64_t n1[1] = {wiq->ne1}; return m.gemm.bf16w_small16(m.mixed_h, w1, n1, 1, m.q_idx, T, N, 0); }()) && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     pt.mark(kPfQsaPrep, cs);
                     if (qsa_fuse_nr()) {
                         rms_rope_rows(m.Kc, kKvW, kHeadDim, m.Kc, kKvW, (const float*) wkn->data, T, kNKv, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
@@ -6081,7 +6118,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wsd = need(v, "ffn_down_shexp.weight", err);
                     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                     pt.mark(kPfRouter, cs);
-                    if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!(!m.mixed_bf_lo && m.mixed_h && !wr->q8_scale && wr->data && wr->kind == core::WeightKind::Bf16InF32 && wr->ne0 == N && [&] { const uint16_t* w1[1] = {(const uint16_t*) wr->data}; const int64_t n1[1] = {wr->ne1}; return m.gemm.bf16w_small16(m.mixed_h, w1, n1, 1, m.logits, T, N, 0); }()) && !bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
 #endif

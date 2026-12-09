@@ -49,6 +49,11 @@ public:
     /// shape (so the caller falls back to bf16(), with the same ldx).
     bool bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K);
 
+    /// STRATA_PF_SMALL16=1 (HIP): Y = X . [W_0; W_1; ...]^T for small BF16 matrices W_i [n_i][K], converted to FP16 in
+    /// an own scratch and run by f16() (the prompt's WMMA GEMM) on the FP16 image X; false (nothing launched) when off.
+    bool bf16w_small16(const uint16_t* X16, const uint16_t* const* W, const int64_t* n, int nw, float* Y, int64_t T, int64_t K,
+                       int64_t ldy = 0);
+
     /// Y = X . W^T with both in FP16 (bits).
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
