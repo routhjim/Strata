@@ -995,6 +995,99 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
     }
 }
 
+/// STRATA_GUMBEL_FAST (local, with STRATA_SPEC_GUMBEL=1): a draft's Gumbel-max pick in ONE launch, single precision.  The draft is checked
+/// against the target's own exact pick, so this only has to agree with it often: score = logit / T - log E(seed, counter, token id) with
+/// the target's noise; every block keeps its 4 best scores, its largest logit and its partition sum, and the last block to arrive drops
+/// what the target's cuts would drop (logit below max + log(cut)) and picks.  No penalties (a penalised request only drafts worse).
+/// out_prob = min(1, 2 x the pick's probability): a drawn token is less likely than the argmax a greedy draft offers but agrees with the
+/// target more often, so --spec-min-p 0.5 (best for greedy requests) gates a sampled draft at 0.25 (RX 7900 XTX: 242 vs 226 tok/s at 0.5).
+struct FastGumbelBlock { float score[4]; int idx[4]; float raw[4]; float mx, z; };
+constexpr int kFastGumbelThreads = 256;
+
+__device__ __forceinline__ float gumbel_neg_log_e(uint64_t seed, uint64_t counter, uint32_t token) {
+    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) token * 0xD1B54A32D192ED03ull);   // gumbel_exp's hash
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    const uint64_t m = z >> 11;                                   // u = (m + 0.5) / 2^53; E = -log(u) = -log1p(-(1 - u))
+    const float q = ((float) (9007199254740991ull - m) + 0.5f) * 1.1102230246251565e-16f;   // 1 - u, exact where u is near 1
+    const float e = q < 0.5f ? -log1pf(-q) : -logf(((float) m + 0.5f) * 1.1102230246251565e-16f);
+    return -logf(e > 1e-37f ? e : 1e-37f);
+}
+
+__global__ void __launch_bounds__(kFastGumbelThreads)
+coupled_gumbel_fast_kernel(const float* __restrict__ logits, int nv, int n_blocks, const SamplerParams* __restrict__ dp,
+                           const int* __restrict__ step_rec, const int* __restrict__ sub_to_id, FastGumbelBlock* sc, unsigned* arrived,
+                           int* ring, int cap, int j, int* out_id, float* out_prob) {
+    constexpr int NT = kFastGumbelThreads;
+    __shared__ float l_score[NT];
+    __shared__ float l_tmp[NT];
+    __shared__ int last;
+    const int t = threadIdx.x, b = blockIdx.x, v0 = b * kSplitBlockSpan, v1 = min(v0 + kSplitBlockSpan, nv);
+    const float temp = dp->temperature, inv_t = temp > 0.0f ? 1.0f / temp : 1.0f;
+    const uint64_t seed = dp->seed, counter = strata::core::coupled_draft_counter((int64_t) step_rec[0]);
+    float best = -1e30f, braw = -1e30f, mx = -1e30f;
+    int bidx = -1;
+    for (int v = v0 + t; v < v1; v += NT) {
+        const float l = logits[v];
+        mx = fmaxf(mx, l);
+        const float s = l * inv_t + gumbel_neg_log_e(seed, counter, (uint32_t) (sub_to_id != nullptr ? sub_to_id[v] : v));
+        if (s > best) { best = s; braw = l; bidx = v; }
+    }
+    l_score[t] = best;
+    l_tmp[t] = mx;
+    __syncthreads();
+#pragma unroll 1
+    for (int h = NT / 2; h > 0; h >>= 1) {
+        if (t < h) l_tmp[t] = fmaxf(l_tmp[t], l_tmp[t + h]);
+        __syncthreads();
+    }
+    const float gm = l_tmp[0];
+    __syncthreads();
+    float z = 0.0f;
+    for (int v = v0 + t; v < v1; v += NT) z += __expf((logits[v] - gm) * inv_t);
+    l_tmp[t] = z;
+    int rank = 0;
+    for (int i = 0; i < NT; ++i) rank += l_score[i] > best || (l_score[i] == best && i < t);
+    __syncthreads();
+#pragma unroll 1
+    for (int h = NT / 2; h > 0; h >>= 1) {
+        if (t < h) l_tmp[t] += l_tmp[t + h];
+        __syncthreads();
+    }
+    if (rank < 4) { sc[b].score[rank] = best; sc[b].idx[rank] = bidx; sc[b].raw[rank] = braw; }
+    if (t == 0) { sc[b].mx = gm; sc[b].z = l_tmp[0]; }
+    __threadfence();
+    __syncthreads();
+    if (t == 0) last = atomicAdd(arrived, 1u) == (unsigned) (n_blocks - 1);
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (t != 0) return;
+    *arrived = 0u;
+    const volatile FastGumbelBlock* r = sc;
+    float m = -1e30f;
+    for (int i = 0; i < n_blocks; ++i) m = fmaxf(m, r[i].mx);
+    float total = 0.0f;
+    for (int i = 0; i < n_blocks; ++i) total += r[i].z * __expf((r[i].mx - m) * inv_t);
+    const float cut = fmaxf(dp->min_p, dp->top_p < 1.0f ? 0.2f * (1.0f - dp->top_p) : 1e-5f);   // about what top_p leaves in (0.95: 1 %)
+    const float floor_l = m + logf(cut);
+    float s1 = -1e30f, r1 = m;
+    int i1 = -1;
+    for (int i = 0; i < n_blocks; ++i)
+        for (int k = 0; k < 4; ++k) {
+            const float s = r[i].score[k], raw = r[i].raw[k];
+            if (raw < floor_l) continue;
+            if (s > s1) { s1 = s; r1 = raw; i1 = r[i].idx[k]; }
+        }
+    if (i1 < 0 || i1 >= nv) i1 = 0;
+    const int id = sub_to_id != nullptr ? sub_to_id[i1] : i1;
+    *out_id = id;
+    *out_prob = fminf(1.0f, 2.0f * __expf((r1 - m) * inv_t) / total);
+    ring[cap + j] = id;
+}
+
 // ---- PROBABILISTIC DRAFT ACCEPTANCE (include/strata/core/spec_prob.hpp, STRATA_SPEC_PROB=1) ----
 //
 // `sampled_probs_warp` is `sampled_tail_warp`'s chain without the pick: the same arithmetic instruction for
@@ -1496,6 +1589,15 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     if (nv <= 0 || n_blocks > kSplitMaxBlocks || scratch == nullptr) {
         std::fprintf(stderr, "coupled_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
         std::exit(1);
+    }
+    static const int fast = [] { const char* e = std::getenv("STRATA_GUMBEL_FAST"); return e != nullptr ? std::atoi(e) : 0; }();
+    if (fast > 0 && gumbel_env()) {   // scratch: the arrival counter (zeroed once, setup_coupled; each launch leaves it 0), then the blocks' lists
+        static_assert(sizeof(FastGumbelBlock) + 64 <= (size_t) kSelMax * sizeof(int2), "the split sampler's scratch holds the fast draw's");
+        coupled_gumbel_fast_kernel<<<(unsigned) n_blocks, kFastGumbelThreads, 0, s>>>(
+            logits, nv, n_blocks, params, step_rec, sub_to_id, (FastGumbelBlock*) ((uint8_t*) scratch + 64), (unsigned*) scratch, ring, cap, j,
+            out_id, out_prob);
+        coupled_check("coupled_draft gumbel fast");
+        return;
     }
     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
                                                                                            id_vocab, params, ring, cap, j);
