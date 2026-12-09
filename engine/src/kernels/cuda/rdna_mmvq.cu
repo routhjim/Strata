@@ -622,6 +622,91 @@ bool arch_is_gfx11_wmma() {
     return ok[dev] == 2;
 }
 
+
+// STRATA_XTX_FUSE & 33554432: the draft layer's two input projections (Q8_0: the embedding on its one row, the hidden state on its HC
+// rows) and their sum R = hidden + embedding, one wave a row
+template <int T, int HC>
+__global__ void __launch_bounds__(256) rdna_mtp_fc_kernel(const Q80* __restrict__ we, const Q80* __restrict__ wh, const Q81* __restrict__ xe,
+                                                          const Q81* __restrict__ xh, float* __restrict__ out, int n) {
+    const int lane = threadIdx.x & 31, row = blockIdx.x * 8 + (threadIdx.x >> 5), nb = n / 32, b_lane = lane >> 2, q_off = (lane & 3) * 8;
+    if (row >= n) return;
+    float ae[T], ah[T * HC];
+#pragma unroll
+    for (int c = 0; c < T; ++c) ae[c] = 0.0f;
+#pragma unroll
+    for (int c = 0; c < T * HC; ++c) ah[c] = 0.0f;
+    const Q80 *re = we + (size_t) row * nb + b_lane, *rh = wh + (size_t) row * nb + b_lane;
+    for (int st = 0; st < nb / 8; ++st) {
+        const Q80 *be = re + st * 8, *bh = rh + st * 8;
+        const float de = __half2float(be->d), dh = __half2float(bh->d);
+        const int e0 = (int) ld32_a2(be->qs + q_off), e1 = (int) ld32_a2(be->qs + q_off + 4);
+        const int h0 = (int) ld32_a2(bh->qs + q_off), h1 = (int) ld32_a2(bh->qs + q_off + 4);
+        const int at = b_lane + st * 8;
+#pragma unroll
+        for (int c = 0; c < T; ++c) {
+            const Q81* xb = xe + (size_t) c * nb + at;
+            const int* qp = reinterpret_cast<const int*>(xb->qs + q_off);
+            ae[c] = fmaf(de * __low2float(xb->ds), (float) dot4_s8(e1, qp[1], dot4_s8(e0, qp[0], 0)), ae[c]);
+        }
+#pragma unroll
+        for (int c = 0; c < T * HC; ++c) {
+            const Q81* xb = xh + (size_t) c * nb + at;
+            const int* qp = reinterpret_cast<const int*>(xb->qs + q_off);
+            ah[c] = fmaf(dh * __low2float(xb->ds), (float) dot4_s8(h1, qp[1], dot4_s8(h0, qp[0], 0)), ah[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < T; ++c) {
+        const float e = wsum32(ae[c]);
+#pragma unroll
+        for (int k = 0; k < HC; ++k) {
+            const float h = wsum32(ah[c * HC + k]);
+            if (lane == 0) out[((size_t) c * HC + k) * n + row] = h + e;
+        }
+    }
+}
+// ... and its Q4_0 draft head on one row: one wave reads four rows, a lane two 32-value blocks of each
+__global__ void __launch_bounds__(256) rdna_q40_head_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y,
+                                                            int n_out) {
+    constexpr int RW = 4;
+    const int lane = threadIdx.x & 31, row0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * RW;
+    float acc[RW];
+    bool on[RW];
+    uint32_t q[2][RW][4];
+    float d[2][RW];
+#pragma unroll
+    for (int r = 0; r < RW; ++r) { acc[r] = 0.0f; on[r] = row0 + r < n_out; }
+#pragma unroll
+    for (int it = 0; it < 2; ++it)
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const uint8_t* b = w + ((size_t) (on[r] ? row0 + r : 0) * 64 + lane + 32 * it) * 18;
+            d[it][r] = __half2float(*reinterpret_cast<const __half*>(b));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) q[it][r][i] = ld32_a2(b + 2 + 4 * i);
+        }
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const Q81* xb = x + lane + 32 * it;
+        const int* xw = reinterpret_cast<const int*>(xb->qs);
+        const float2 ds = __half22float2(xb->ds);
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            int sum = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sum = dot4_s8((int) (q[it][r][i] & 0x0f0f0f0fu), xw[i], sum);
+                sum = dot4_s8((int) ((q[it][r][i] >> 4) & 0x0f0f0f0fu), xw[i + 4], sum);
+            }
+            acc[r] += d[it][r] * ((float) sum * ds.x - 8.0f * ds.y);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        const float v = wsum32(acc[r]);
+        if (lane == 0 && on[r]) y[row0 + r] = v;
+    }
+}
 }  // namespace
 
 bool rdna_q6k_enabled() {
@@ -735,6 +820,26 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
     return true;
 }
 
+bool rdna_mtp_fc(const void* we, const void* wh, const void* xe, const void* xh, float* out, int n, int hc, int n_tok, void* stream) {
+    if (!rdna_q6k_enabled() || hc != 4 || n % 256 != 0 || n_tok < 1 || n_tok > 8) return false;
+    const auto *e = static_cast<const Q80*>(we), *h = static_cast<const Q80*>(wh);
+    const auto *qe = static_cast<const Q81*>(xe), *qh = static_cast<const Q81*>(xh);
+    cudaStream_t s = (cudaStream_t) stream;
+#define STRATA_FC_CASE(T) case T: rdna_mtp_fc_kernel<T, 4><<<(unsigned) ((n + 7) / 8), 256, 0, s>>>(e, h, qe, qh, out, n); break
+    switch (n_tok) {
+        STRATA_FC_CASE(1); STRATA_FC_CASE(2); STRATA_FC_CASE(3); STRATA_FC_CASE(4);
+        STRATA_FC_CASE(5); STRATA_FC_CASE(6); STRATA_FC_CASE(7); STRATA_FC_CASE(8);
+    }
+#undef STRATA_FC_CASE
+    return true;
+}
+bool rdna_q40_head(const void* w, const void* xq, float* y, int n_in, int n_out, void* stream) {
+    if (!rdna_q6k_enabled() || n_in != 2048 || n_out < 1) return false;
+    rdna_q40_head_kernel<<<(unsigned) ((n_out + 31) / 32), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(w),
+                                                                                             static_cast<const Q81*>(xq), y, n_out);
+    return true;
+}
+
 bool rdna_q80_seg_mmvq(const void* const* w, float* const* y, const int* n_out, int nseg, const void* xq, int n_in, int ncols,
                        void* stream) {
     if (!rdna_q6k_enabled() || nseg < 1 || nseg > 3 || ncols < 1 || ncols > 8 || n_in <= 0 || (n_in % 256) != 0) return false;
@@ -834,6 +939,8 @@ bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, 
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q80_dpp_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q80_seg_mmvq(const void* const*, float* const*, const int*, int, const void*, int, int, void*) { return false; }
+bool rdna_mtp_fc(const void*, const void*, const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_q40_head(const void*, const void*, float*, int, int, void*) { return false; }
 bool rdna_seg_mix(const uint16_t* const*, float* const*, const int*, int, const void* const*, float* const*, const int*, int, const float*,
                   const void*, int, int, const float*, const float*, void*) { return false; }
 bool rdna_route_shared(const float*, int, const uint16_t*, float*, int, const uint16_t*, float*, const void*, const void*, const void*,

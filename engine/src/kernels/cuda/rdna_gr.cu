@@ -834,7 +834,8 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
         }
         if constexpr (kGrX) {
             if ((gr_xtx() & 4194304) != 0) {
-                rdna_gr_down_x<T, 2><<<dim3(LR / (2 * WV) + (HC * T + WV - 1) / WV, 2 * HC), TH, 0, st>>>(m);
+                if ((gr_xtx() & 67108864) != 0) rdna_gr_down_x<T, 4><<<dim3(LR / (4 * WV) + (HC * T + WV - 1) / WV, 2 * HC), TH, 0, st>>>(m);
+                else rdna_gr_down_x<T, 2><<<dim3(LR / (2 * WV) + (HC * T + WV - 1) / WV, 2 * HC), TH, 0, st>>>(m);
                 if (sb) gpu_stamp(sb, si + 1, st);
                 rdna_gr_up_x<T, 32><<<N / 32, 512, 0, st>>>(m);
                 return;

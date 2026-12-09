@@ -3002,6 +3002,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                                               nullptr, nullptr, cs);
                 }
 #endif
+                [[maybe_unused]] bool snap3 = false;   // STRATA_XTX_FUSE & 134217728: ... and the indexer tail's snapshot
                 bool nr3 = false;   // STRATA_XTX_FUSE & 131072: k, q and the indexer's query normed and rotated here, in one launch
 #if defined(STRATA_USE_HIP)
                 if ((xtx_fuse() & 131072) != 0 && q_seg_done && idx_seg_done && native_qsa_enabled() && native_rope_enabled() && !st.kv_rot &&
@@ -3016,7 +3017,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                           qcur_ + tb * NH * HD, (int) (n * NH), (int) HD, pos_ + tb * NH};
                     const strata::kernels::NormRopeSeg si{qidx_ + tb * IQ * ID, (int) ID, (const float*) wiqn->data, qidx_ + tb * IQ * ID,
                                                           (int) (n * IQ), (int) ID, qb ? pos_i + tb * IQ : pos_ + tb * NH};
-                    strata::kernels::native_qsa_norm_rope_segs(sq, sk, si, (int) s.n_rot, EPS, rope_scaling(), cs);
+                    snap3 = (xtx_fuse() & 134217728) != 0 && !batch_rec_ && !sidem && grp == 0;
+                    strata::kernels::native_qsa_norm_rope_segs(sq, sk, si, (int) s.n_rot, EPS, rope_scaling(), cs, snap3 ? st.idx_tail : nullptr,
+                                                               snap3 ? tail_snap_ + (size_t) qi * TS : nullptr, snap3 ? (int) TS : 0);
                     nr3 = true;
                 }
 #endif
@@ -3053,7 +3056,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 }
                 stamp(l, 8, grp);
-                if (!sidem) idx_snap(cs);
+                if (!sidem && !snap3) idx_snap(cs);
                 // Batch slot runs with distinct Q8 pools share one append launch; unsupported layouts keep the old path.
                 bool appended_q8_groups = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)

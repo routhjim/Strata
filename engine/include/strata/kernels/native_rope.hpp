@@ -31,5 +31,6 @@ bool native_norm_rope_usable(int head_dim, int n_rot);
 /// (STRATA_XTX_FUSE & 131072): native_qsa_rms_norm_rope over three row sets in one launch
 struct NormRopeSeg { const float* x; int in_stride; const float* gamma; float* out; int rows, n_cols; const int* positions; };
 void native_qsa_norm_rope_segs(const NormRopeSeg& a, const NormRopeSeg& b, const NormRopeSeg& c, int n_rot, float epsilon,
-                               const RopeScaling& scaling, void* stream);
+                               const RopeScaling& scaling, void* stream, const float* cp_src = nullptr,
+                               float* cp_dst = nullptr, int cp_n = 0);
 }

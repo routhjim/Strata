@@ -139,8 +139,14 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
 // STRATA_XTX_FUSE & 131072: up to three such row sets (the keys, the queries, the indexer's queries) in one launch
 template <bool TAB>
 __global__ void norm_rope_segs_kernel(NormRopeSeg a, NormRopeSeg b, NormRopeSeg c, int n_rot, float epsilon, float theta_scale, float freq_scale,
-                                      float corr_low, float corr_high, float ext_factor, float mscale, const int32_t* mtab, RopeTab rt) {
+                                      float corr_low, float corr_high, float ext_factor, float mscale, const int32_t* mtab, RopeTab rt,
+                                      const float* cp_src, float* cp_dst, int cp_n) {
     int row = blockIdx.x;
+    if (row >= a.rows + b.rows + c.rows) {   // STRATA_XTX_FUSE & 134217728: a plain copy in the same launch
+        const int i = (row - a.rows - b.rows - c.rows) * 256 + threadIdx.x;
+        if (i < cp_n) cp_dst[i] = cp_src[i];
+        return;
+    }
     if (row >= a.rows) { row -= a.rows; a = b; if (row >= a.rows) { row -= a.rows; a = c; } }
     norm_rope_body<TAB>(row, a.x, a.in_stride, a.gamma, a.out, a.n_cols, n_rot, epsilon, theta_scale, freq_scale, corr_low, corr_high,
                         ext_factor, mscale, a.positions, mtab, rt);
@@ -265,21 +271,21 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 void native_qsa_norm_rope_segs(const NormRopeSeg& a, const NormRopeSeg& b, const NormRopeSeg& c, int n_rot, float epsilon,
-                               const RopeScaling& scaling, void* stream) {
+                               const RopeScaling& scaling, void* stream, const float* cp_src, float* cp_dst, int cp_n) {
     for (const NormRopeSeg* g : {&a, &b, &c})
-        if (!g->x || !g->gamma || !g->out || !g->positions || g->rows < 1 || (g->n_cols != 128 && g->n_cols != 256) || g->in_stride < g->n_cols)
+        if (g->rows != 0 && (!g->x || !g->gamma || !g->out || !g->positions || g->rows < 1 || (g->n_cols != 128 && g->n_cols != 256) || g->in_stride < g->n_cols))
             throw std::invalid_argument("native_qsa_norm_rope_segs: invalid arguments");
     if (!stream || n_rot != 64 || rope_scaling_invalid(scaling) != nullptr) throw std::invalid_argument("native_qsa_norm_rope_segs: invalid arguments");
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
     const RopeKernelArgs k = scaling.kernel_args(n_rot);
     const RopeTab rt = rope_table_for(scaling);
-    const unsigned rows = unsigned(a.rows + b.rows + c.rows);
+    const unsigned rows = unsigned(a.rows + b.rows + c.rows + (cp_n + 255) / 256);
     if (rt.cos != nullptr)
         norm_rope_segs_kernel<true><<<rows, 256, 0, static_cast<cudaStream_t>(stream)>>>(a, b, c, n_rot, epsilon, theta_scale, k.freq_scale,
-            k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+            k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt, cp_src, cp_dst, cp_n);
     else
         norm_rope_segs_kernel<false><<<rows, 256, 0, static_cast<cudaStream_t>(stream)>>>(a, b, c, n_rot, epsilon, theta_scale, k.freq_scale,
-            k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+            k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt, cp_src, cp_dst, cp_n);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

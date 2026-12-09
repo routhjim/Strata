@@ -200,6 +200,33 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
+// STRATA_XTX_FUSE & 33554432: native_qsa.cu's norm<1024> of T rows of n columns (the embeddings), then T rows of hc * n (the hidden
+// states), each block quantizing the row it normed
+__global__ void __launch_bounds__(1024) mtp_norm_quantize_kernel(const float* __restrict__ emb, const float* __restrict__ ge, Q81Block* __restrict__ qe,
+                                                                 const float* __restrict__ hid, const float* __restrict__ gh,
+                                                                 Q81Block* __restrict__ qh, int n, int hc, int T, float eps) {
+    const bool is_h = int(blockIdx.x) >= T;
+    const int row = is_h ? int(blockIdx.x) - T : int(blockIdx.x), cols = is_h ? n * hc : n, tid = threadIdx.x, lane = tid & 31;
+    const float* x = (is_h ? hid : emb) + (size_t) row * cols;
+    const float* g = is_h ? gh : ge;
+    Q81Block* q = (is_h ? qh : qe) + (size_t) row * (cols / Q8K);
+    float partial = 0.0f;
+    for (int col = tid; col < cols; col += 1024) { const float v = x[col]; partial += v * v; }
+    __shared__ float sums[32];
+    partial = warp_sum(partial);
+    if (lane == 0) sums[tid >> 5] = partial;
+    __syncthreads();
+    partial = warp_sum(sums[lane]);
+    const float scale = rsqrtf(partial / cols + eps);
+    for (int col = tid; col < cols; col += 1024) {
+        const float xi = scale * x[col] * g[col];
+        const float amax = warp_max(fabsf(xi)), sum = warp_sum(xi);
+        const float d = q8_1_finite(amax / 127.0f);
+        q[col / Q8K].qs[lane] = q8_1_quant(xi, d, amax);
+        if (lane == 0) q[col / Q8K].ds = q8_1_ds(d, sum);
+    }
+}
+
 // STRATA_XTX_FUSE & 262144: native_qsa_gate_apply and native_quantize_q8_1 of its rows in one launch
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void qsa_gate_quantize_kernel(const float* __restrict__ attn, const float* __restrict__ q_full, Q81Block* __restrict__ y,
@@ -3372,6 +3399,15 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     launch_pdl(native_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream), x,
                static_cast<Q81Block*>(x_q8_1), n_total);
+    launch_check();
+}
+
+void native_mtp_norm_quantize(const float* emb, const float* gamma_e, void* xq_e, const float* hid, const float* gamma_h, void* xq_h, int n, int hc,
+                              int n_tok, float eps, void* stream) {
+    if (!emb || !gamma_e || !xq_e || !hid || !gamma_h || !xq_h || !stream || n % 1024 != 0 || hc < 1 || n_tok < 1)
+        throw std::invalid_argument("native_mtp_norm_quantize: invalid arguments");
+    mtp_norm_quantize_kernel<<<(unsigned) (2 * n_tok), 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+        emb, gamma_e, static_cast<Q81Block*>(xq_e), hid, gamma_h, static_cast<Q81Block*>(xq_h), n, hc, n_tok, eps);
     launch_check();
 }
 

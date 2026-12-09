@@ -353,7 +353,8 @@ private:
     std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> hc8_off_;   ///< tensor -> (codes, scales) offsets in hc8_
     unsigned* fz_cnt_ = nullptr;
     float* fz_ = nullptr;
-    bool q_in_front_ = false, q_seg_done_ = false;
+    bool q_in_front_ = false, q_seg_done_ = false, q_nr_done_ = false;
+    uint8_t* fz_xq_ = nullptr;   // STRATA_XTX_FUSE & 33554432: the q8_1 images of the draft layer's inputs, [max_t][1 + hc][n_embd]
     bool make_fuse(const std::vector<uint8_t>& blob, std::string& err);
     void hc8_bind(const char* base, strata::kernels::FusedGrArgs& a) const;
     cudaStream_t cs_ = nullptr;

@@ -45,6 +45,11 @@ int native_mmvq_b6_rows();
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
                           void* stream);
 
+// HIP (STRATA_XTX_FUSE & 33554432): the draft layer's input projections + sum; its Q4_0 head; its two input norms + q8_1 images
+bool rdna_mtp_fc(const void* we, const void* wh, const void* xe, const void* xh, float* out, int n, int hc, int n_tok, void* stream);
+bool rdna_q40_head(const void* w, const void* xq, float* y, int n_in, int n_out, void* stream);
+void native_mtp_norm_quantize(const float* emb, const float* gamma_e, void* xq_e, const float* hid, const float* gamma_h, void* xq_h, int n, int hc,
+                              int n_tok, float eps, void* stream);
 void native_qsa_gate_quantize(const float* attn, const float* q_full, void* x_q8_1, int n_head, int head_dim, void* stream);
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);

@@ -327,6 +327,12 @@ bool MtpDrafter::make_fuse(const std::vector<uint8_t>& blob, std::string& err) {
         return false;
     }
     cudaMemset(fz_cnt_, 0, N / 32 * sizeof(unsigned));
+    static const bool xtx_draft = [] { const char* e = std::getenv("STRATA_XTX_FUSE"); return e != nullptr && (std::strtol(e, nullptr, 0) & 33554432) != 0; }();
+    if (xtx_draft && g_->hc == 4 &&
+        cudaMalloc((void**) &fz_xq_, (size_t) max_t_ * 5 * (size_t) strata::kernels::native_q8_1_bytes((int) N, 1)) != cudaSuccess) {
+        err = "mtp: STRATA_XTX_FUSE: the buffers do not fit";
+        return false;
+    }
     uint64_t at = 0;
     for (const Tensor* t : todo) {
         const size_t n = (size_t) t->rows * (size_t) t->cols;
@@ -1394,6 +1400,14 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
                                  (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
         }
+        bool fc_done = false;
+        if (fz_xq_ != nullptr && !hnorm_stream_ && wt_fc_embedding == 8 && wt_fc_hidden == 8 && T <= 8 && T <= max_t_ && HC == 4 && N == 2048) {
+            void* qe = fz_xq_;
+            void* qh = fz_xq_ + (size_t) T * (N / 32) * 36;
+            native_mtp_norm_quantize(emb_, f32("pre_fc_norm_embedding.weight"), qe, Rin_, f32("pre_fc_norm_hidden.weight"), qh, (int) N, (int) HC, T, EPS, cs);
+            fc_done = rdna_mtp_fc(wp_fc_embedding, wp_fc_hidden, qe, qh, R_, (int) N, (int) HC, T, cs);
+        }
+        if (!fc_done) {
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
         native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
@@ -1408,6 +1422,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
+        }
         g_mp.stamp(2, cs);
         // ---- the attention hyper-connection
         const bool qfuse_hc = mtp_qfuse_hc_on();
@@ -1454,7 +1469,20 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         // check 6; STRATA_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes). K rows of one token
         // are consecutive in `pos`, tokens are NH apart, so a one-token window is the fusable case.
         const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
-        if (T == 1 && fuse_nr) {
+        q_nr_done_ = false;
+        if (fz_xq_ != nullptr && native_rope_enabled() && s.n_rot == 64 && (HD == 128 || HD == 256) && !st_.kv_rot) {
+            // the K rows of up to three tokens a launch; a one-token pass's Q rows too
+            auto kseg = [&](int t) {
+                return t < T ? NormRopeSeg{kcur_ + t * NKV * HD, (int) HD, f32("self_attn.k_norm.weight"), kcur_ + t * NKV * HD, (int) NKV, (int) HD, pos + t * NH}
+                             : NormRopeSeg{nullptr, 0, nullptr, nullptr, 0, 0, nullptr};
+            };
+            q_nr_done_ = T == 1 && q_seg_done_;
+            if (q_nr_done_)
+                native_qsa_norm_rope_segs(kseg(0), NormRopeSeg{qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) NH, (int) HD, pos}, kseg(T),
+                                          (int) s.n_rot, EPS, rope_scaling(), cs);
+            else
+                for (int t = 0; t < T; t += 3) native_qsa_norm_rope_segs(kseg(t), kseg(t + 1), kseg(t + 2), (int) s.n_rot, EPS, rope_scaling(), cs);
+        } else if (T == 1 && fuse_nr) {
             native_qsa_rms_norm_rope(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) NKV, (int) HD,
                                      (int) s.n_rot, EPS, rope_scaling(), pos, cs);
         } else {
@@ -1527,7 +1555,9 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (!q_seg_done_) native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         q_seg_done_ = false;
         // all T tokens' q rows at once (the rows of token t sit at pos[t * NH ..], so row r reads pos[r])
-        if (fuse_nr) {
+        if (q_nr_done_) {
+            q_nr_done_ = false;
+        } else if (fuse_nr || (fz_xq_ != nullptr && native_rope_enabled() && s.n_rot == 64 && (HD == 128 || HD == 256))) {
             native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
                                      (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos, cs);
         } else {
@@ -1550,8 +1580,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         g_mp.stamp(6, cs);
+        if (fz_xq_ != nullptr) native_qsa_gate_quantize(attn_, qfull_, xq_, (int) (T * NH), (int) HD, cs);
+        else {
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
+        }
         native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
         g_mp.stamp(7, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
@@ -1740,6 +1773,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+        if (!(fz_xq_ != nullptr && sub && dhead_type_ == 2 && T == 1 && rdna_q40_head(dhead_, xq_, head_logits_, (int) N, (int) nv, cs)))
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
         g_mp.stamp(14, cs);
