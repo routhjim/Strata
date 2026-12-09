@@ -775,6 +775,8 @@ __global__ void __launch_bounds__(S * RG) gdn_out_norm_kernel(const float* __res
 // block's work is needed; hbuf is still written, the commit reads it).  The norm needs all 128 columns: the head's LAST block to finish does it
 // (an atomic count), so no block waits for another.
 __device__ unsigned g_xtx_gdn_cnt[256];   // zero at load; each launch leaves it zero.  One user at a time: the main model's decode windows
+// CONV false (& 524288): the conv keeps its own launch
+template <bool CONV>
 __global__ void __launch_bounds__(GS_COLS * RG) xtx_gdn_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
                                                                const float* __restrict__ w, float* __restrict__ hbuf, int C,
                                                                const float* __restrict__ state, const float* __restrict__ gate,
@@ -804,8 +806,10 @@ __global__ void __launch_bounds__(GS_COLS * RG) xtx_gdn_kernel(const float* __re
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
     for (int t = 0; t < T; ++t) {
+        float yv;
+        if constexpr (CONV) {
         float yq = conv(cq, t), yk = conv(ck, t);
-        const float yv = conv(cv, t);
+        yv = conv(cv, t);
         float ssq = yq * yq, ssk = yk * yk;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) { ssq += __shfl_xor_sync(0xffffffffu, ssq, o); ssk += __shfl_xor_sync(0xffffffffu, ssk, o); }
@@ -819,6 +823,13 @@ __global__ void __launch_bounds__(GS_COLS * RG) xtx_gdn_kernel(const float* __re
         if (blockIdx.y == 0) { ht[cq] = yq; ht[ck] = yk; }
         if (rg == 0) ht[cv] = yv;
         __syncthreads();
+        } else {
+        const float* ht = hbuf + (size_t) t * C;
+        yv = ht[cv];
+        sk[tid] = ht[ck];
+        sq[tid] = ht[cq];
+        __syncthreads();
+        }
         const float g = __expf(gate[(size_t) t * h_v + head]);
         float kv = 0.0f;
 #pragma unroll
@@ -1821,18 +1832,21 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
 }
 
 bool xtx_gdn_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, const float* state, const float* gate,
-                   const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* xq, void* stream) {
+                   const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* xq, void* stream, bool conv) {
 #if defined(__HIPCC__)
     if (!history || !qkv || !conv_w || !h || !state || !gate || !beta || !z || !gamma || !y || !xq || h_k <= 0 || h_v % h_k || h_v > 256 ||
         n_tok < 1 || n_tok > 8 || channels != S * (2 * h_k + h_v))
         return false;
-    xtx_gdn_kernel<<<dim3((unsigned) h_v, S / GS_COLS), dim3(GS_COLS, RG), 0, (cudaStream_t) stream>>>(
+    const dim3 gr((unsigned) h_v, S / GS_COLS), bl(GS_COLS, RG);
+    if (conv) xtx_gdn_kernel<true><<<gr, bl, 0, (cudaStream_t) stream>>>(
+        history, qkv, conv_w, h, channels, state, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, (GdnQ81*) xq);
+    else xtx_gdn_kernel<false><<<gr, bl, 0, (cudaStream_t) stream>>>(
         history, qkv, conv_w, h, channels, state, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, (GdnQ81*) xq);
     check("xtx_gdn_multi");
     return true;
 #else
     (void) history; (void) qkv; (void) conv_w; (void) h; (void) channels; (void) state; (void) gate; (void) beta; (void) z; (void) gamma;
-    (void) eps; (void) y; (void) h_k; (void) h_v; (void) n_tok; (void) xq; (void) stream;
+    (void) eps; (void) y; (void) h_k; (void) h_v; (void) n_tok; (void) xq; (void) stream; (void) conv;
     return false;
 #endif
 }
@@ -2565,10 +2579,10 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
 #if defined(__HIPCC__)
 // local (STRATA_XTX_FUSE & 4096): native_router.cu's route_topk_logits<256, 8> (a wave per token) and the all-resident plan that reads its
 // ids, in one work-group
-__global__ void __launch_bounds__(256) xtx_route_plan_kernel(const float* __restrict__ logits, int32_t* ids, float* __restrict__ weights,
-                                                             int n_tok, const int32_t* __restrict__ res, const uint8_t* cache_base,
-                                                             const unsigned long long* slot_off, long long blob,
-                                                             int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err) {
+__device__ __forceinline__ void xtx_route_plan_body(const float* logits, int32_t* ids, float* __restrict__ weights,
+                                                    int n_tok, const int32_t* __restrict__ res, const uint8_t* cache_base,
+                                                    const unsigned long long* slot_off, long long blob,
+                                                    int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err) {
     constexpr int NE = 256, K = 8, V = NE / 32;
     const int tk = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (tk < n_tok) {
@@ -2614,6 +2628,102 @@ __global__ void __launch_bounds__(256) xtx_route_plan_kernel(const float* __rest
     __threadfence();
     __syncthreads();
     resident_plan_body<256>(ids, n_tok * K, K, res, NE, cache_base, slot_off, blob, pl, capx, nullptr, 0, plan_err);
+}
+__global__ void __launch_bounds__(256) xtx_route_plan_kernel(const float* __restrict__ logits, int32_t* ids, float* __restrict__ weights,
+                                                             int n_tok, const int32_t* __restrict__ res, const uint8_t* cache_base,
+                                                             const unsigned long long* slot_off, long long blob,
+                                                             int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err) {
+    xtx_route_plan_body(logits, ids, weights, n_tok, res, cache_base, slot_off, blob, pl, capx, plan_err);
+}
+// STRATA_XTX_FUSE & 2097152 (local): rdna_route_shared_kernel (rdna_mmvq.cu: the router's 256 BF16 rows, the shared expert's gate row and its gate
+// / up Q8_0 rows) and xtx_route_plan_kernel in one launch: the LAST of the 32 router blocks to finish picks the top-8 and plans (no block waits).
+__device__ unsigned g_xtx_route_cnt;   // zero at load; each launch leaves it zero
+struct XtxRoute {
+    const float* x; const uint16_t* wr; float* logits; const uint16_t* wg; float* sg; const void *xq, *w_gate, *w_up; float *gate, *up;
+    int n_in, n_ff, n_tok;
+    int32_t* ids; float* weights; const int32_t* res; const uint8_t* cache_base; const unsigned long long* slot_off; long long blob;
+    int32_t* pl; long long capx; volatile uint32_t* plan_err;
+};
+__device__ __forceinline__ float xtx_rp_wsum(float v) {
+#define XTX_DPP(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+    v += XTX_DPP(v, 0x161);
+    v += XTX_DPP(v, 0x162);
+    v += XTX_DPP(v, 0x164);
+    v += XTX_DPP(v, 0x168);
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+#undef XTX_DPP
+    return v;
+}
+template <int NC>
+__global__ void __launch_bounds__(256) xtx_route_shared_plan_kernel(XtxRoute m) {
+    typedef uint32_t u32_a2 __attribute__((aligned(2), may_alias));
+    constexpr int ne = 256;
+    const int lane = threadIdx.x & 31, n_in = m.n_in, n_ff = m.n_ff;
+    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    if (row <= ne) {
+        const uint2* __restrict__ w = reinterpret_cast<const uint2*>(row < ne ? m.wr + (size_t) row * n_in : m.wg) + lane;
+        const int steps = n_in / 128;
+#pragma unroll 4
+        for (int st = 0; st < steps; ++st) {
+            const uint2 q = w[st * 32];
+            const float w0 = __int_as_float((int) (q.x << 16)), w1 = __int_as_float((int) (q.x & 0xffff0000u));
+            const float w2 = __int_as_float((int) (q.y << 16)), w3 = __int_as_float((int) (q.y & 0xffff0000u));
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const float4 v = reinterpret_cast<const float4*>(m.x + (size_t) c * n_in)[st * 32 + lane];
+                acc[c] = fmaf(w3, v.w, fmaf(w2, v.z, fmaf(w1, v.y, fmaf(w0, v.x, acc[c]))));
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float v = xtx_rp_wsum(acc[c]);
+            if (lane == 0) { if (row < ne) m.logits[(size_t) c * ne + row] = v; else m.sg[c] = v; }
+        }
+    } else {
+        row -= ne + 1;
+        const uint8_t* w = (const uint8_t*) m.w_gate;
+        float* y = m.gate;
+        if (row >= n_ff) { row -= n_ff; w = (const uint8_t*) m.w_up; y = m.up; }
+        if (row < n_ff) {
+            const int nb = n_in / 32, q_off = (lane & 3) * 8, steps = nb / 8;
+            const uint8_t* __restrict__ rw = w + ((size_t) row * nb + (lane >> 2)) * 34;
+            const GdnQ81* __restrict__ xr = (const GdnQ81*) m.xq + (lane >> 2);
+#pragma unroll 2
+            for (int st = 0; st < steps; ++st) {
+                const uint8_t* wb = rw + st * 8 * 34;
+                const float wd = __half2float(*(const __half*) wb);
+                const int q0 = (int) *(const u32_a2*) (wb + 2 + q_off), q1 = (int) *(const u32_a2*) (wb + 6 + q_off);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const GdnQ81* xb = xr + (size_t) c * nb + st * 8;
+                    const int* qp = reinterpret_cast<const int*>(xb->qs + q_off);
+                    int s = __builtin_amdgcn_sudot4(true, q0, true, qp[0], 0, false);
+                    s = __builtin_amdgcn_sudot4(true, q1, true, qp[1], s, false);
+                    acc[c] = fmaf(wd * __low2float(xb->ds), (float) s, acc[c]);
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const float v = xtx_rp_wsum(acc[c]);
+                if (lane == 0) y[(size_t) c * n_ff + row] = v;
+            }
+        }
+    }
+    if (blockIdx.x >= ne / 8) return;
+    __shared__ int last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        last = __hip_atomic_fetch_add(&g_xtx_route_cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == (unsigned) (ne / 8 - 1);
+        if (last) __hip_atomic_store(&g_xtx_route_cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    xtx_route_plan_body(m.logits, m.ids, m.weights, m.n_tok, m.res, m.cache_base, m.slot_off, m.blob, m.pl, m.capx, m.plan_err);
 }
 #endif
 
@@ -3835,6 +3945,38 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
     }
     check("resident_hits_plan");
 }
+bool xtx_route_shared_plan(const float* x, int n_in, const uint16_t* w_router, float* logits, const uint16_t* w_gate_inp, float* sg, const void* xq,
+                           const void* w_gate, const void* w_up, float* gate, float* up, int n_ff, int n_tok, int32_t* ids, float* weights,
+                           const int32_t* res_layer, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                           int32_t* plan, long long capx, uint32_t* plan_err, void* stream) {
+#if defined(__HIPCC__)
+    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in % 256) != 0 || n_ff < 1 ||
+        (((uintptr_t) x & 15u) | ((uintptr_t) w_router & 7u) | ((uintptr_t) w_gate_inp & 7u)) != 0)
+        return false;
+    const XtxRoute m{x, w_router, logits, w_gate_inp, sg, xq, w_gate, w_up, gate, up, n_in, n_ff, n_tok,
+                     ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, plan_err};
+    const unsigned blocks = (unsigned) ((256 + 1 + 2 * n_ff + 7) / 8);
+    cudaStream_t s = (cudaStream_t) stream;
+    switch (n_tok) {
+        case 1: xtx_route_shared_plan_kernel<1><<<blocks, 256, 0, s>>>(m); break;
+        case 2: xtx_route_shared_plan_kernel<2><<<blocks, 256, 0, s>>>(m); break;
+        case 3: xtx_route_shared_plan_kernel<3><<<blocks, 256, 0, s>>>(m); break;
+        case 4: xtx_route_shared_plan_kernel<4><<<blocks, 256, 0, s>>>(m); break;
+        case 5: xtx_route_shared_plan_kernel<5><<<blocks, 256, 0, s>>>(m); break;
+        case 6: xtx_route_shared_plan_kernel<6><<<blocks, 256, 0, s>>>(m); break;
+        case 7: xtx_route_shared_plan_kernel<7><<<blocks, 256, 0, s>>>(m); break;
+        default: xtx_route_shared_plan_kernel<8><<<blocks, 256, 0, s>>>(m); break;
+    }
+    check("xtx_route_shared_plan");
+    return true;
+#else
+    (void) x; (void) n_in; (void) w_router; (void) logits; (void) w_gate_inp; (void) sg; (void) xq; (void) w_gate; (void) w_up; (void) gate; (void) up;
+    (void) n_ff; (void) n_tok; (void) ids; (void) weights; (void) res_layer; (void) cache_base; (void) slot_off; (void) blob; (void) plan; (void) capx;
+    (void) plan_err; (void) stream;
+    return false;
+#endif
+}
+
 bool xtx_route_plan(const float* logits, int32_t* ids, float* weights, int n_tok, const int32_t* res_layer, const uint8_t* cache_base,
                     const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx, uint32_t* plan_err, void* stream) {
 #if defined(__HIPCC__)

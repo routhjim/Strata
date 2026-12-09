@@ -173,7 +173,13 @@ void gpu_noop(void* stream);
 void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, int64_t src_w, void* stream);
 /// local (HIP, STRATA_XTX_FUSE & 65536): gdn_conv_l2_multi + gdn_step_norm_multi (read-only state, every row's output and its q8_1) in one launch
 bool xtx_gdn_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, const float* state, const float* gate,
-                   const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* xq, void* stream);
+                   const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* xq, void* stream,
+                   bool conv = true);
+/// local (HIP, STRATA_XTX_FUSE & 2097152): rdna_route_shared + xtx_route_plan in one launch
+bool xtx_route_shared_plan(const float* x, int n_in, const uint16_t* w_router, float* logits, const uint16_t* w_gate_inp, float* sg, const void* xq,
+                           const void* w_gate, const void* w_up, float* gate, float* up, int n_ff, int n_tok, int32_t* ids, float* weights,
+                           const int32_t* res_layer, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                           int32_t* plan, long long capx, uint32_t* plan_err, void* stream);
 
 // ---- perf-review E-6: a layer whose routed experts are all in VRAM needs nothing from the host
 /// One group's plan, built on the device when every routed expert of its n*k entries is resident: the host pool's

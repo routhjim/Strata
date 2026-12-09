@@ -7692,10 +7692,10 @@ bool xtx_expert_shared_supported(int gu_type, int d_type, int64_t n_embd, int64_
 bool xtx_expert_shared(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                        const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                        void* scratch, float* out, const float* sh_gate, const float* sh_up, const void* sh_down, float* sh_out, int n_tok,
-                       void* stream, int where) {
+                       void* stream, int where, const XtxCombine* combine) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && STRATA_EXP_LAYOUTS && defined(STRATA_Q6K_EXPERTS)
     if (!xtx_expert_shared_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || L.had_block != 0 || L.tail_off != 0 || L.gu_nib ||
-        cap_groups < 1 || cap_groups > 64 || n_tok < 1 || n_tok > 8)
+        cap_groups < 1 || cap_groups > 64 || n_tok < 1 || n_tok > 8 || (combine != nullptr && where == 2))
         return false;
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
@@ -7713,7 +7713,8 @@ bool xtx_expert_shared(const NativeExpertLayout& L, const unsigned long long* gr
         else if (gu0) xtx_gu_sh_w0<G><<<gs, 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, S); \
         else xtx_gu_sh_w12<G><<<gs, 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, S); } while (0)
 #define XD(D) do { \
-        if (in_dn) xtx_dn_sh_w12<D><<<dim3(32, cap + 1), 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, S); \
+        if (combine != nullptr) xtx_dn_cmb_w12<D><<<dim3(32, cap), 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, *combine); \
+        else if (in_dn) xtx_dn_sh_w12<D><<<dim3(32, cap + 1), 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, S); \
         else xtx_dn_w12<D><<<dim3(32, cap), 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); } while (0)
     if (L.gu_type == 12) XG(12); else XG(13);
     if (L.d_type == 13) XD(13); else XD(14);
@@ -7724,7 +7725,7 @@ bool xtx_expert_shared(const NativeExpertLayout& L, const unsigned long long* gr
 #else
     (void) L; (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent_dst; (void) ent_tok; (void) cap_groups; (void) cap_entries;
     (void) x_q8_1; (void) scratch; (void) out; (void) sh_gate; (void) sh_up; (void) sh_down; (void) sh_out; (void) n_tok; (void) stream;
-    (void) where;
+    (void) where; (void) combine;
     return false;
 #endif
 }

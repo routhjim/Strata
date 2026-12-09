@@ -602,6 +602,40 @@ template <int TD> __global__ void __launch_bounds__(256) ATTR xtx_dn_sh_##SUF(co
     STRATA_XSH_ROW(32, 1) \
     xtx_down_body<TD, 256, false, false, false>(blockIdx.x, g, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
 }
+// STRATA_XTX_FUSE & 1048576: the combine (native_moe.cu's combine<true, true>: the weighted parts plus the gated shared row) in the down launch.
+// Block x of every expert writes rows [64 x, 64 x + 64); the LAST of them to finish combines those rows (no block waits).
+__device__ unsigned g_xtx_cmb_cnt[32];   // zero at load; each launch leaves it zero
+template <int TD>
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12))) xtx_dn_cmb_w12(const unsigned long long* grp_ptr, const int32_t* grp_start,
+        const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, NativeExpertLayout L, float* out, XtxCombine B) {
+    const int bx = blockIdx.x, ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    xtx_down_body<TD, 256, false, false, false>(bx, blockIdx.y, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    __shared__ int last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        last = __hip_atomic_fetch_add(g_xtx_cmb_cnt + bx, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == (unsigned) (ng - 1);
+        if (last) __hip_atomic_store(g_xtx_cmb_cnt + bx, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const int row = bx * 64 + (threadIdx.x & 63);
+    for (int t = threadIdx.x >> 6; t < B.n_tok; t += 4) {
+        const volatile float* p = B.parts + (size_t) t * 8 * 2048 + row;
+        float sum = (0.0f + p[0]) * B.weights[t * 8];
+#pragma unroll
+        for (int e = 1; e < 8; ++e) sum = fmaf(p[(size_t) e * 2048], B.weights[t * 8 + e], sum);
+        {
+#pragma clang fp contract(off)
+            const float g = 1.0f / (1.0f + __expf(-B.sg[t]));
+            const float sh = B.shared[(size_t) t * 2048 + row] * g;
+            sum += sh;
+        }
+        B.out[(size_t) t * 2048 + row] = sum;
+    }
+}
 STRATA_XSH(w0, )
 STRATA_XSH(w12, __attribute__((amdgpu_waves_per_eu(12))))
 #undef STRATA_XSH
