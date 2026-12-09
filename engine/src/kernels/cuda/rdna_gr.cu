@@ -487,6 +487,279 @@ __global__ void __launch_bounds__(TH) rdna_gr_up(RdnaGr m) {
     up_body<T, Q8, A8>(m, blockIdx.x);
 }
 
+// ---- STRATA_XTX_FUSE & 4194304 (local): down_a8_body / up_body with their memory reads side by side instead of one token after another.
+// The same arithmetic in the same order.  down: every token's inputs are loaded at once, the squares come from those same values, and the
+// inject rows have as many blocks as they need for one pass (2 -> 3 passes of one block at 5 tokens).  up: the partial sums of every token are
+// loaded at once; UX = 32 columns a block (512 threads) also makes the q8_1 tail the block's own (no meeting of two blocks).
+template <int T>
+__device__ __forceinline__ void inject_slice_x(const RdnaGr& m, int slice, int first) {
+    const int t = threadIdx.x, lane = t & 31, wv = t >> 5, c = slice >> 1, h = slice & 1, e0 = c * N + h * H;
+    const int it = first + wv;
+    if (it >= HC * T) return;
+    const int row = it / T, k = it - row * T;
+    const FusedGrArgs& a = m.a[k];
+    const uint4* w4 = reinterpret_cast<const uint4*>(a.w_inject + (size_t) row * D + e0);
+    uint4 wb[HQ];
+    float4 rr[HQ][2], bb[HQ][2], gg[HQ][2];
+#pragma unroll
+    for (int q = 0; q < HQ; ++q) wb[q] = ntload(w4 + lane + 32 * q);
+#pragma unroll
+    for (int q = 0; q < HQ; ++q) {
+        const int i = (lane + 32 * q) * 8;
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            rr[q][u] = *reinterpret_cast<const float4*>(a.R + e0 + i + 4 * u);
+            gg[q][u] = *reinterpret_cast<const float4*>(a.w_norm + e0 + i + 4 * u);
+        }
+    }
+    const bool ap = a.apply;
+    float gw = 0.0f;
+    if (ap) {
+        gw = 2.0f * sigm(a.inj_prev[c] / (float) HC);
+#pragma unroll
+        for (int q = 0; q < HQ; ++q)
+#pragma unroll
+            for (int u = 0; u < 2; ++u) bb[q][u] = *reinterpret_cast<const float4*>(a.bo_prev + h * H + (lane + 32 * q) * 8 + 4 * u);
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int q = 0; q < HQ; ++q) {
+        float4 v[2];
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            float4 r = rr[q][u];
+            if (ap) {
+                const float4 b = bb[q][u];
+                r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y); r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+            }
+            const float4 g = gg[q][u];
+            v[u] = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+        }
+        acc = dot8(wb[q], v[0], v[1], acc);
+    }
+    const float s = wsum(acc);
+    if (lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + LR + row] = s;
+}
+
+constexpr bool kGrX = H / 4 == TH && LR == TH && PR == LR + HC;   // a thread holds one float4 of a token's half stream
+
+template <int T, int RW>
+__global__ void __launch_bounds__(TH) rdna_gr_down_x(RdnaGr m) {
+    __shared__ __align__(16) uint32_t xq[T][H / 4];
+    __shared__ float xd[T][H / 32];
+    __shared__ float sq[WV][T];
+    const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
+    const int rg = blockIdx.x, slice = blockIdx.y, c = slice >> 1, h = slice & 1;
+    if (rg >= LR / (RW * WV)) {
+        if (m.a[0].w_inject != nullptr) inject_slice_x<T>(m, slice, (rg - LR / (RW * WV)) * WV);
+        return;
+    }
+    const int8_t* qd = reinterpret_cast<const int8_t*>(m.a[0].w_down);
+    const float* sd = m.a[0].s_down;
+    uint2 wq[RW][HQ];
+    float wd[RW][HQ];
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        const int row = (rg * WV + wv) * RW + r;
+        const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + c * N + h * H);
+        const float* s2 = sd + (size_t) row * (D / 32) + (c * N + h * H) / 32;
+#pragma unroll
+        for (int q = 0; q < HQ; ++q) {
+            wq[r][q] = ntload2(w2 + lane + 32 * q);
+            wd[r][q] = s2[(lane + 32 * q) >> 2];
+        }
+    }
+    const int e0 = c * N + h * H, i = t * 4;
+    float4 rv[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) rv[k] = *reinterpret_cast<const float4*>(m.a[k].R + e0 + i);
+    const float4 g = *reinterpret_cast<const float4*>(m.a[0].w_norm + e0 + i);
+    if (m.a[0].apply) {   // one value for the window (gr_read_group)
+        float4 bv[T];
+        float iv[T];
+#pragma unroll
+        for (int k = 0; k < T; ++k) { bv[k] = *reinterpret_cast<const float4*>(m.a[k].bo_prev + h * H + i); iv[k] = m.a[k].inj_prev[c]; }
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float gw = 2.0f * sigm(iv[k] / (float) HC);
+            const float4 b = bv[k];
+            float4& r = rv[k];
+            r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y); r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        const float4 r = rv[k];
+        const float4 v = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+        quant4(v, &xq[k][t], &xd[k][i >> 5], (i & 31) == 0);
+    }
+    if (rg == 0) {
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float4 r = rv[k];
+            const float v = wsum(fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, 0.0f)))));
+            if (lane == 0) sq[wv][k] = v;
+        }
+    }
+    __syncthreads();
+    if (rg == 0 && t < T) {
+        float s = 0.0f;
+        for (int w = 0; w < WV; ++w) s += sq[w][t];
+        m.ss[t * 2 * HC + slice] = s;
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        float acc[RW];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) acc[r] = 0.0f;
+#pragma unroll
+        for (int q = 0; q < HQ; ++q) {
+            const int ch = lane + 32 * q;
+            const uint2 av = *reinterpret_cast<const uint2*>(&xq[k][ch * 2]);
+            const float ad = xd[k][ch >> 2];
+#pragma unroll
+            for (int r = 0; r < RW; ++r) acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
+        }
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const int row = (rg * WV + wv) * RW + r;
+            const float v = wsum(acc[r]);
+            if (lane == 0) m.part[((size_t) k * 2 * HC + slice) * PR + row] = v;
+        }
+    }
+}
+
+template <int T, int UX>
+__global__ void __launch_bounds__(UX * 16) rdna_gr_up_x(RdnaGr m) {
+    constexpr int TX = UX * 16;
+    __shared__ __align__(16) uint32_t loq[T][LR / 4];
+    __shared__ float lod[T][LR / 32];
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ float rs[T][HC];
+    __shared__ float g[T][HC][UX];
+    const int t = threadIdx.x, bx = blockIdx.x;
+    const int rr = t >> 2, q = t & 3;
+    const int c = rr / UX, dd = rr - c * UX, d = bx * UX + dd, i = c * N + d;
+    uint2 w8[LU];
+    float d8[LU];
+    const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
+    const float* su = m.a[0].s_up;
+    const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
+#pragma unroll
+    for (int u = 0; u < LU; ++u) {
+        w8[u] = ntload2(w2 + q + 4 * u);
+        d8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)];
+    }
+    float rv[T], bv[T], iv[T], wn = m.a[0].w_norm[i];
+    const bool ap = m.a[0].apply;
+#pragma unroll
+    for (int k = 0; k < T; ++k) rv[k] = m.a[k].R[i];
+    if (ap) {
+#pragma unroll
+        for (int k = 0; k < T; ++k) { bv[k] = m.a[k].bo_prev[d]; iv[k] = m.a[k].inj_prev[c]; }
+    }
+    // the thread's partial sums: row t & 255 of tokens KQ0, KQ0 + KS, ...
+    constexpr int KS = TX / LR, KM = (T + KS - 1) / KS;
+    const int j = t & (LR - 1), k0 = t / LR;
+    float ps[KM][HC];
+#pragma unroll
+    for (int n = 0; n < KM; ++n) {
+        const int k = k0 + n * KS;
+        if (k < T) {
+            const float* p = m.part + (size_t) k * 2 * HC * PR + j;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) ps[n][cc] = p[(2 * cc) * PR] + p[(2 * cc + 1) * PR];
+        }
+    }
+    if (t < T * HC) {
+        const int k = t / HC, cs = t - k * HC;
+        const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
+        rs[k][cs] = rsqrtf(s / (float) N + m.a[k].eps);
+        if (bx == 0) m.a[k].rs[cs] = rs[k][cs];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int n = 0; n < KM; ++n) {
+        const int k = k0 + n * KS;
+        if (k < T) {
+            float s = 0.0f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], ps[n][cc], s);
+            const float x = s / (float) HC;
+            const float y = x / (1.0f + __expf(-x));
+            lo[k][j] = y;
+            if (bx == 0) m.a[k].lo[j] = y;
+        }
+    }
+    if (bx == 0 && m.a[0].w_inject != nullptr && t < T * HC) {
+        const int k = t / HC, jj = LR + t - k * HC;
+        const float* p = m.part + (size_t) k * 2 * HC * PR + jj;
+        float s = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], p[(2 * cc) * PR] + p[(2 * cc + 1) * PR], s);
+        m.a[k].inject_out[jj - LR] = s;
+    }
+    __syncthreads();
+    for (int idx = t; idx < T * (LR / 4); idx += TX) {
+        const int k = idx / (LR / 4), f = idx - k * (LR / 4);
+        const float4 v = *reinterpret_cast<const float4*>(&lo[k][4 * f]);
+        quant4(v, &loq[k][f], &lod[k][f >> 3], (f & 7) == 0);
+    }
+    __syncthreads();
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        float a = 0.0f;
+#pragma unroll
+        for (int u = 0; u < LU; ++u) {
+            const int jj = (q + 4 * u) * 8;
+            a = fmaf(d8[u] * lod[k][jj >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][jj >> 2])), a);
+        }
+        a += __shfl_xor_sync(0xffffffffu, a, 1);
+        a += __shfl_xor_sync(0xffffffffu, a, 2);
+        acc[k] = a;
+    }
+    if (q == 0) {
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            float r = rv[k];
+            if (ap) {
+                r = fmaf(bv[k], 2.0f * sigm(iv[k] / (float) HC), r);
+                m.a[k].R_out[i] = r;
+            }
+            g[k][c][dd] = r * wn * rs[k][c] * sigm(acc[k]);
+        }
+    }
+    __syncthreads();
+    if (t < T * UX) {
+        const int k = t / UX, col = t - k * UX;
+        float s = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s += g[k][cc][col];
+        const float xi = s / (float) HC;
+        m.a[k].mixed[bx * UX + col] = xi;
+        if constexpr (UX == 32) {
+            if (m.a[0].q8_mixed != nullptr) {   // q8_tail's arithmetic: wave k holds token k's 32 columns
+                float amax = fabsf(xi), sum = xi;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                const float dq = q8_1_finite(amax / 127.0f);
+                const int8_t qv = q8_1_quant(xi, dq, amax);
+                RdnaQ81* y = reinterpret_cast<RdnaQ81*>(m.a[k].q8_mixed) + bx;
+                y->qs[col] = qv;
+                if (col == 0) y->ds = q8_1_ds(dq, sum);
+            }
+        }
+    }
+    if constexpr (UX != 32) if (m.a[0].q8_mixed != nullptr) q8_tail<T>(m, bx * UX);
+}
+long gr_xtx() {
+    static const long v = [] { const char* e = std::getenv("STRATA_XTX_FUSE"); return e != nullptr ? std::strtol(e, nullptr, 0) : 0L; }();
+    return v;
+}
+
 __device__ __forceinline__ bool grid_barrier_bounded(unsigned* bar, unsigned nblocks, uint64_t t0) {
     __shared__ int ok;
     __syncthreads();
@@ -556,6 +829,16 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
             }
             if (g_gr_can_fuse[dev] == 2) {
                 rdna_gr_fused<T><<<kFusedBlocks, TH, 0, st>>>(m);
+                return;
+            }
+        }
+        if constexpr (kGrX) {   // 4194304: both halves; 8388608: up in 16-column blocks; 16777216: down only
+            if ((gr_xtx() & 4194304) != 0) {
+                rdna_gr_down_x<T, 2><<<dim3(LR / (2 * WV) + (HC * T + WV - 1) / WV, 2 * HC), TH, 0, st>>>(m);
+                if (sb) gpu_stamp(sb, si + 1, st);
+                if ((gr_xtx() & 16777216) != 0) rdna_gr_up<T, true, true><<<UB, TH, 0, st>>>(m);
+                else if ((gr_xtx() & 8388608) != 0) rdna_gr_up_x<T, 16><<<N / 16, 256, 0, st>>>(m);
+                else rdna_gr_up_x<T, 32><<<N / 32, 512, 0, st>>>(m);
                 return;
             }
         }
